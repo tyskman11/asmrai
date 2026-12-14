@@ -8,16 +8,8 @@ from urllib.request import Request, urlopen
 from .config import Config
 
 FALLBACK = {
-    "en": ["Hello, and welcome. Let's slow down together and get comfortable.", "Take a deep breath in, and let it out slowly.",
-           "I'm going to tap softly, and you can just listen.", "Nothing you have to do right now. Just relax.",
-           "Let the sounds wash over you, one at a time.", "You're doing so well. Stay with the sound.",
-           "Now a gentle brushing, slowly from one side to the other.", "Feel your shoulders drop. Everything is quiet and calm.",
-           "A little closer now. Just soft sounds and soft words.", "Rest here for a moment. There is no hurry at all."],
-    "de": ["Hallo und willkommen. Lass uns gemeinsam ganz langsam werden.", "Atme tief ein und ganz langsam wieder aus.",
-           "Ich klopfe jetzt leise, und du hoerst einfach zu.", "Du musst gerade nichts tun. Entspann dich einfach.",
-           "Lass die Geraeusche nacheinander an dir vorbeiziehen.", "Das machst du ganz toll. Bleib bei den Klaengen.",
-           "Jetzt ein sanftes Buersten, langsam von einer Seite zur anderen.", "Spuer, wie deine Schultern sinken. Alles ist ruhig.",
-           "Ein kleines Stueck naeher. Nur leise Klaenge und leise Worte.", "Ruh dich einen Moment aus. Es eilt gar nichts."],
+    "en": {"intro": "Hello, settle in. This is a quiet moment just for you.", "body": ["Take one slow breath and let the room become softer.", "There is nothing to follow now; let each sound arrive and fade.", "Stay with the gentle rhythm for a little while.", "Let your shoulders become heavy and your thoughts pass by.", "The space is calm, and there is no need to hurry.", "Notice the soft distance between the left and right side."], "outro": "We can leave the rest in silence now. Sleep well."},
+    "de": {"intro": "Hallo, komm in Ruhe an. Dieser Moment ist nur für dich.", "body": ["Atme einmal langsam ein, und lass den Raum weicher werden.", "Du musst nichts verfolgen. Lass jedes Geräusch kommen und wieder gehen.", "Bleib noch einen Moment bei diesem sanften Rhythmus.", "Lass die Schultern schwer werden und die Gedanken vorbeiziehen.", "Hier ist alles ruhig, und es gibt keine Eile.", "Nimm wahr, wie die Klänge langsam von links nach rechts wandern."], "outro": "Den Rest lassen wir jetzt in Stille ausklingen. Schlaf gut."},
 }
 
 
@@ -25,8 +17,9 @@ def write_lines(config: Config, count: int, language: str, theme: str, words: in
     """-> (Zeilen, quelle) mit quelle in {'llm','fallback'}"""
     base = config.get("llm", "base_url")
     if base and config.get("llm", "enabled", True):
-        prompt = (f"Write {count} calm, whispered ASMR lines in language '{language}' for a relaxation video. "
+        prompt = (f"Write {count} calm, varied ASMR lines in language '{language}' for a relaxation video. "
                   f"Theme: {theme or 'relaxing, sleepy triggers'}. Each line about {words} words (2-4 sentences), soothing, no emojis, no stage directions. "
+                  "The first line is a single brief welcome; do not greet again. Every later line must use distinct wording and avoid repeating reassurance phrases. "
                   f"Style hints (frequent words from the genre, use sparingly): {', '.join(style_words[:12]) or 'none'}. "
                   + (f"Speaker personality: {persona.get('personality')}. Occasionally use phrases like: {'; '.join(persona.get('catchphrases', [])[:4])}. " if persona and persona.get("personality") else "")
                   + "Return ONLY a JSON array of strings.")
@@ -42,4 +35,11 @@ def write_lines(config: Config, count: int, language: str, theme: str, words: in
         except Exception:  # noqa: BLE001 - LLM optional
             pass
     pool = FALLBACK.get(language, FALLBACK["en"]); rng = random.Random(seed)
-    return [rng.choice(pool) for _ in range(count)], "fallback"
+    if count <= 0: return [], "fallback"
+    body = list(pool["body"]); rng.shuffle(body)
+    lines = [pool["intro"]]
+    while len(lines) < max(1, count - 1):
+        lines.extend(body)
+        rng.shuffle(body)
+    if count > 2: lines.append(pool["outro"])
+    return lines[:count], "fallback"

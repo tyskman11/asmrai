@@ -134,7 +134,10 @@ class JobManager:
             if kind not in self.queues:
                 self.queues[kind] = queue.PriorityQueue()
                 threading.Thread(target=self._worker, args=(kind,), daemon=True, name=f"job-{kind}").start()
-            self.queues[kind].put((-priority, next(self._seq), job_id))          # hoehere Prioritaet zuerst, gleiche: Reihenfolge des Eintreffens
+            # ``priority`` is kept with the queue entry.  A later manual
+            # reorder adds a fresh entry; stale entries must not be able to
+            # start the job in their former position.
+            self.queues[kind].put((-priority, next(self._seq), job_id, priority)) # hoehere Prioritaet zuerst, gleiche: Reihenfolge des Eintreffens
 
     def submit(self, kind: str, title: str, params: dict | None = None, priority: int = 0) -> int:
         if kind not in self.handlers: raise ValueError(f"Unbekannte Job-Art: {kind}")
@@ -150,6 +153,30 @@ class JobManager:
         if row["status"] != "queued": raise ValueError("Nur wartende Jobs lassen sich vorziehen.")
         self.db.execute("UPDATE jobs SET priority=? WHERE id=?", (priority, job_id))
         self._enqueue(row["kind"], job_id)           # zusaetzlicher Eintrag mit neuer Prioritaet; der alte wird beim Abholen uebersprungen
+
+    def reorder(self, job_id: int, direction: str) -> list[int]:
+        """Move one waiting job in the one dashboard-visible queue.
+
+        Workers may execute different job kinds in parallel, but the user
+        manages one unambiguous waiting order: position 1, then 2, then 3.
+        Priorities are therefore normalised across *all* queued jobs.
+        """
+        if direction not in {"up", "down"}: raise ValueError("Ungültige Richtung.")
+        row = self.db.one("SELECT kind,status FROM jobs WHERE id=?", (job_id,))
+        if not row: raise KeyError("Job nicht gefunden")
+        if row["status"] != "queued": raise ValueError("Nur wartende Jobs lassen sich umsortieren.")
+        rows = self.db.query("SELECT id FROM jobs WHERE status='queued' ORDER BY priority DESC, id")
+        ids = [item["id"] for item in rows]; index = ids.index(job_id)
+        target = index - 1 if direction == "up" else index + 1
+        if target < 0 or target >= len(ids): return ids
+        ids[index], ids[target] = ids[target], ids[index]
+        # Higher number wins in PriorityQueue.  Re-enqueue every changed job;
+        # the expected-priority guard in _worker ignores old queue entries.
+        self.db.many("UPDATE jobs SET priority=? WHERE id=?", [((len(ids) - pos) * 10, jid) for pos, jid in enumerate(ids)])
+        for jid in ids:
+            queued = self.db.one("SELECT kind FROM jobs WHERE id=?", (jid,))
+            if queued: self._enqueue(queued["kind"], jid)
+        return ids
 
     def cancel(self, job_id: int) -> bool:
         context = self.contexts.get(job_id)
@@ -168,9 +195,9 @@ class JobManager:
 
     def _worker(self, kind: str) -> None:
         while True:
-            job_id = self.queues[kind].get()[2]
+            queued = self.queues[kind].get(); job_id, expected_priority = queued[2], queued[3]
             row = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-            if not row or row["status"] != "queued": continue
+            if not row or row["status"] != "queued" or row.get("priority", 0) != expected_priority: continue
             context = JobContext(self, job_id, kind, row["title"]); self.contexts[job_id] = context; _local.ctx = context
             self.db.execute("UPDATE jobs SET status='running', started=? WHERE id=?", (time.time(), job_id))
             log.info("=== Job %s gestartet: %s (%s) ===", job_id, row["title"], kind)

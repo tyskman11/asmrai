@@ -56,8 +56,10 @@ def default_relax(config: Config, voice_id: str) -> float:
     kind, _, ref = (voice_id or "").partition(":")
     if kind == "blend":
         meta = blend_dir(config, *ref.split("/", 1)) / "blend.json" if "/" in ref else None
-        if meta and meta.exists(): return float(json.loads(meta.read_text(encoding="utf-8")).get("relax", 0.4))
-    return 0.3
+        # A latent average is already less stable than a single source voice.
+        # Do not add the former strong pitch/formant post-processing by default.
+        if meta and meta.exists(): return min(0.12, float(json.loads(meta.read_text(encoding="utf-8")).get("relax", 0.08)))
+    return 0.08
 
 
 def list_blends(config: Config, db: Database) -> list[dict]:
@@ -68,7 +70,7 @@ def list_blends(config: Config, db: Database) -> list[dict]:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             out.append({"id": f"blend:{persona['slug']}/{meta_file.parent.name}", "name": f"{meta.get('name', meta_file.parent.name)} (Mix, {persona['name']})", "kind": "blend",
                         "owner": persona["name"], "consent": True, "model": persona["slug"], "mix": meta_file.parent.name, "relax": meta.get("relax"),
-                        "sources": len(meta.get("sources", [])), "preview": (meta_file.parent / "preview.wav").exists()})
+                        "sources": len(meta.get("sources", [])), "preview": (meta_file.parent / "preview.wav").exists(), "preview_kind": "XTTS-Mix"})
     return out
 
 

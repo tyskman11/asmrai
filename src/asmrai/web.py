@@ -12,7 +12,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .app import App
 from .profile import build_profile, get_profile
@@ -36,6 +36,18 @@ class Api:
 
     @route("GET", "/api/overview")
     def overview(self, q, body): return self.app.overview()
+
+    @route("GET", "/api/triggers")
+    def triggers(self, q, body): return self.app.detected_triggers()
+
+    @route("POST", r"/api/creators/(\d+)/triggers/([^/]+)/rename")
+    def rename_trigger(self, q, body, cid, name): return self.app.rename_trigger(int(cid), name, body.get("name", ""))
+
+    @route("POST", r"/api/creators/(\d+)/triggers/([^/]+)/rebuild")
+    def rebuild_trigger(self, q, body, cid, name): return self.app.rebuild_trigger(int(cid), name)
+
+    @route("GET", "/api/generator-options")
+    def generator_options(self, q, body): return self.app.generator_options()
 
     @route("GET", "/api/doctor")
     def doctor(self, q, body): return self.app.doctor()
@@ -103,13 +115,24 @@ class Api:
     def profile(self, q, body, cid): return get_profile(self.app.db, int(cid)) or {}
 
     @route("POST", r"/api/creators/(\d+)/profile")
-    def rebuild_profile(self, q, body, cid): return build_profile(self.app.db, int(cid))
+    def rebuild_profile(self, q, body, cid): return {"job": self.app.rebuild_profile(int(cid))}
 
     @route("GET", r"/api/videos/(\d+)")
     def video(self, q, body, vid): return self.app.video_detail(int(vid))
 
     @route("GET", r"/api/videos/(\d+)/series")
     def series(self, q, body, vid): return self.app.video_series(int(vid))
+
+    @route("POST", r"/api/videos/(\d+)/vision-labels/(\d+)")
+    def vision_label(self, q, body, vid, frame):
+        return self.app.save_vision_label(int(vid), int(frame), body.get("labels") or {}, bool(body.get("approved")))
+
+    @route("GET", "/api/vision/dataset")
+    def vision_dataset(self, q, body): return self.app.vision_dataset_status()
+
+    @route("POST", "/api/vision/dataset/export")
+    def vision_dataset_export(self, q, body):
+        return {"job": self.app.jobs.submit("vision_dataset", "Vision-Trainingsdatensatz exportieren", {})}
 
     # Stimmen / Figuren ----------------------------------------------------------------------------
     @route("GET", "/api/voices")
@@ -152,6 +175,10 @@ class Api:
 
     @route("POST", r"/api/models/([a-z0-9-]+)/voice-blend")
     def model_voice_blend(self, q, body, slug): return {"job": self.app.start_voice_blend(slug, body)}
+
+    @route("POST", "/api/voices/generated")
+    def manage_generated_voice(self, q, body):
+        return self.app.manage_generated_voice(body.get("voice", ""), body.get("action", ""))
 
     @route("POST", r"/api/models/([a-z0-9-]+)/import")
     def model_import(self, q, body, slug): return {"job": self.app.jobs.submit("looks", f"Looks importieren: {slug}", {"slug": slug})}
@@ -198,6 +225,9 @@ class Api:
     @route("POST", r"/api/sessions/(\d+)/replan")
     def replan(self, q, body, sid): return self.app.replan(int(sid), body.get("seed"))
 
+    @route("POST", r"/api/sessions/(\d+)/plan-durations")
+    def update_plan_durations(self, q, body, sid): return self.app.update_plan_durations(int(sid), body.get("durations", []))
+
     @route("POST", r"/api/sessions/(\d+)/audio")
     def render_audio(self, q, body, sid): return {"job": self.app.jobs.submit("audio", f"Audio: Session {sid}", {"session_id": int(sid)})}
 
@@ -218,6 +248,10 @@ class Api:
             errors = [line for line in log_text.splitlines() if "FEHLER" in line.upper()]
             item = {k: v for k, v in row.items() if k != "log"}
             item["error_summary"] = errors[-1][:500] if errors else None
+            context = self.app.jobs.contexts.get(row["id"])
+            if context and row["status"] == "running":
+                item["activity"] = context.current
+                item["idle_seconds"] = round(time.monotonic() - context.last_activity)
             result.append(item)
         return result
 
@@ -242,6 +276,10 @@ class Api:
 
     @route("POST", r"/api/jobs/(\d+)/prioritize")
     def prioritize_job(self, q, body, jid): self.app.jobs.prioritize(int(jid), int(body.get("priority", 20))); return {"ok": True}
+
+    @route("POST", r"/api/jobs/(\d+)/move")
+    def move_job(self, q, body, jid):
+        return {"order": self.app.jobs.reorder(int(jid), str(body.get("direction", "")))}
 
     @route("POST", "/api/jobs/retry-failed")
     def retry_failed_jobs(self, q, body): return {"jobs": self.app.jobs.retry_failed()}
@@ -369,6 +407,7 @@ def make_handler(app: App, host: str, port: int):
         def _static(self, path: str) -> None:
             config = app.config
             if (m := re.match(r"^/media/thumb/(\d+)/(\d)\.jpg$", path)): return self._media(config.work / m.group(1) / "thumbs" / f"{m.group(2)}.jpg")
+            if (m := re.match(r"^/media/vision/(\d+)/(\d+)\.jpg$", path)): return self._media(config.work / m.group(1) / "vision" / f"{m.group(2)}.jpg")
             if (m := re.match(r"^/media/session/(\d+)/(audio|video)(?:\.\w+)?$", path)):
                 row = app.db.one("SELECT audio_path, video_path FROM sessions WHERE id=?", (int(m.group(1)),))
                 target = row and row[f"{m.group(2)}_path"]
@@ -384,15 +423,75 @@ def make_handler(app: App, host: str, port: int):
                 who = m.group(1); profile = get_fusion(app.db, who[1:]) if who[0] == "f" else get_profile(app.db, int(who[1:]))
                 entry = next((t for t in (profile or {}).get("trigger_library", []) if t["name"] == m.group(2)), None)
                 if not entry: return self._json(404, {"error": "Trigger nicht gefunden"})
-                return self._send(200, trig.demo_wav(entry["recipe"], 6.0, 1), "audio/wav")
+                try: seed = max(1, int(parse_qs(urlparse(self.path).query).get("seed", ["1"])[0]))
+                except ValueError: seed = 1
+                # The preview is a new synthesis, never copied source audio.
+                # Calibrate its controls from the visible original example so
+                # this A/B comparison reflects the same local event instead
+                # of only the broad creator-wide cluster average.
+                recipe = dict(entry["recipe"])
+                example = (entry.get("examples") or [None])[0]
+                if not (isinstance(example, dict) and {"video_id", "start", "end"} <= example.keys()): example = None
+                if example and not recipe.get("training"):
+                    video = app.db.one("SELECT path FROM videos WHERE id=?", (int(example["video_id"]),))
+                    source = trig.sample_wav(config, video["path"], float(example["start"]), float(example["end"])) if video else None
+                    if source:
+                        try:
+                            import io
+                            import numpy as np
+                            import soundfile
+                            sample, sample_rate = soundfile.read(io.BytesIO(source), always_2d=True)
+                            sample = np.asarray(sample, dtype=np.float32)
+                            measured = trig.descriptors(sample.mean(axis=1), int(sample_rate))
+                            if measured:
+                                # ``descriptors`` deliberately only describes the mono
+                                # timbre.  The original comparison is stereo, though:
+                                # derive the missing level and movement controls from
+                                # short energy windows, just like the analysis stage.
+                                left, right = sample[:, 0], sample[:, 1]
+                                rms = float(np.sqrt(np.mean((left * left + right * right) / 2.0)))
+                                measured["level_db"] = 20.0 * float(np.log10(max(rms, 1e-9)))
+                                block = max(1, int(sample_rate * 0.25))
+                                pans = []
+                                for start in range(0, len(sample) - block + 1, block):
+                                    window = sample[start:start + block]
+                                    energy_l = float(np.mean(window[:, 0] ** 2))
+                                    energy_r = float(np.mean(window[:, 1] ** 2))
+                                    if energy_l + energy_r > 1e-10:
+                                        pans.append((energy_r ** .5 - energy_l ** .5) / (energy_r ** .5 + energy_l ** .5 + 1e-9))
+                                measured["pan_motion"] = float(np.std(pans)) if len(pans) > 1 else 0.0
+                                for key in ("centroid", "onset_rate", "decay_ms", "resonance_hz", "level_db", "pan_motion"):
+                                    if measured.get(key) is not None: recipe[key] = measured[key]
+                                if measured.get("onset_cv") is not None: recipe["rate_cv"] = measured["onset_cv"]
+                        except Exception as error:  # Preview remains available when an old source cannot be sampled.
+                            log.warning("Original-Kalibrierung fuer Triggerdemo %s fehlgeschlagen: %s", entry["name"], error)
+                seconds = min(8.0, max(2.0, float(example["end"]) - float(example["start"]))) if example else 6.0
+                return self._send(200, trig.demo_wav(recipe, seconds, seed), "audio/wav")
             if (m := re.match(r"^/media/trigger-sample/(\d+)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)\.wav$", path)):
                 from . import triggers as trig
                 video = app.db.one("SELECT path FROM videos WHERE id=?", (int(m.group(1)),))
                 data = trig.sample_wav(config, video["path"], float(m.group(2)), float(m.group(3))) if video else None
                 return self._send(200, data, "audio/wav") if data else self._json(404, {"error": "Ausschnitt nicht verfuegbar"})
+            if (m := re.match(r"^/media/trigger-sample/(\d+)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)\.mp4$", path)):
+                from . import triggers as trig
+                video = app.db.one("SELECT path FROM videos WHERE id=?", (int(m.group(1)),))
+                data = trig.sample_video(config, video["path"], float(m.group(2)), float(m.group(3))) if video else None
+                return self._send(200, data, "video/mp4") if data else self._json(404, {"error": "Videoausschnitt nicht verfuegbar"})
             if (m := re.match(r"^/media/blend/([a-z0-9-]+)/([a-z0-9-]+)\.wav$", path)):
                 from .synth import blend as blend_mod
                 return self._media(blend_mod.blend_dir(config, m.group(1), m.group(2)) / "preview.wav")
+            if (m := re.match(r"^/media/voice-reference/(.+)\.wav$", path)):
+                try:
+                    reference, _text, _language = voices.training_reference(config, app.db, unquote(m.group(1)))
+                    return self._media(reference)
+                except (FileNotFoundError, ValueError) as error:
+                    return self._json(404, {"error": str(error)})
+            if (m := re.match(r"^/media/voice-preview/(.+)\.wav$", path)):
+                try:
+                    data, _label = voices.preview_wav(config, app.db, unquote(m.group(1)))
+                    return self._send(200, data, "audio/wav")
+                except (FileNotFoundError, ValueError) as error:
+                    return self._json(404, {"error": str(error)})
             if (m := re.match(r"^/media/person/([a-z0-9-]+)/image\.jpg$", path)):
                 image = app.person_image(m.group(1))
                 return self._media(image) if image else self._json(404, {"error": "kein Bild"})
@@ -412,7 +511,8 @@ def serve(app: App, host: str | None = None, port: int | None = None) -> None:
     app.watcher = Watcher(app); app.watcher.start()
     from .monitor import Monitor
     interval = float(app.config.get("monitor", "interval_seconds", 5))
-    Monitor(app, f"http://{host}:{port}/", app.config.get("comfyui", "api_url", "http://127.0.0.1:8188").rstrip("/") + "/", interval,
+    from .comfy import api_url
+    Monitor(app, f"http://{host}:{port}/", api_url(app.config) + "/", interval,
             float(app.config.get("monitor", "idle_seconds", 30))).start()
     class QuietServer(ThreadingHTTPServer):
         def handle_error(self, request, client_address):

@@ -288,8 +288,9 @@ def test_persona_cleaning_blocks_minor_and_junk():
     assert out["age"] >= 21 and out["appearance"].startswith("an adult person with long hair") and out["triggers"] == ["tapping", "speech"] and out["name"] == "A B"
 
 
-def test_portrait_waits_for_gpu_jobs(app):
-    from asmrai import portrait
+def test_portrait_waits_for_gpu_jobs(app, monkeypatch):
+    from asmrai import portrait, video
+    monkeypatch.setattr(video, "_api", lambda *a, **k: {"devices": [{"type": "cuda"}]})   # GPU-Backend simulieren
     app.jobs.register("process", lambda ctx, p: time.sleep(0.6))
     busy = app.jobs.submit("process", "x"); time.sleep(0.15)
     class Ctx:
@@ -341,3 +342,19 @@ def test_dominant_identity_excludes_guest_faces():
     embeddings = [main + 0.1 * rng.standard_normal(128) for _ in range(30)] + [guest + 0.1 * rng.standard_normal(128) for _ in range(4)]
     keep = assets.dominant_identity(embeddings)
     assert sum(keep) == 30 and all(keep[:30]) and not any(keep[30:])
+
+
+def test_session_renders_audible_stereo_audio_end_to_end(app):
+    import soundfile
+    from asmrai import generate
+    session = app.create_session({"duration_min": 0.25, "seed": 5, "speech": False})
+    class Ctx:
+        logs = []
+        def check(self): pass
+        def progress(self, value): pass
+        def log(self, message): self.logs.append(message)
+    generate.render_audio(app.config, app.db, session["id"], Ctx())
+    row = app.db.one("SELECT status,audio_path,error FROM sessions WHERE id=?", (session["id"],))
+    assert row["status"] != "failed" and not row["error"], row
+    audio, rate = soundfile.read(row["audio_path"], always_2d=True)
+    assert audio.shape[1] == 2 and len(audio) / rate >= 12 and np.isfinite(audio).all() and float(np.abs(audio).max()) > 0.01

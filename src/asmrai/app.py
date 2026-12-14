@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import random
 import shutil
 import subprocess
 import time
@@ -30,20 +31,51 @@ class App:
         if not self.config.get("vision", "model"):
             self.db.execute("UPDATE stages SET state='skipped', detail='kein Vision-Modell konfiguriert (optional)' "
                             "WHERE stage='vision' AND state='error' AND detail LIKE 'kein Vision-Modell konfiguriert%'")
+        self.normalized_trigger_libraries = self._normalize_saved_trigger_libraries()
         self.jobs = JobManager(self.db)
         self.watcher = None   # wird von web.serve gesetzt
         self.jobs.register("process", lambda ctx, p: pipeline.process_creator(self.config, self.db, ctx, p))
+        self.jobs.register("profile", self._rebuild_profile_job)
         self.jobs.register("audio", lambda ctx, p: generate.render_audio(self.config, self.db, p["session_id"], ctx))
         self.jobs.register("assets", lambda ctx, p: assets.run_action(self.config, self.db, ctx, p))
+        self.jobs.register("trigger_train", self._train_trigger_job)
         self.jobs.register("looks", self._import_looks_job)
         self.jobs.register("voice_blend", self._voice_blend_job)
         self.jobs.register("fusion", self._fusion_job)
         self.jobs.register("portrait", lambda ctx, p: portrait.render_portrait(self, ctx, p))
         self.jobs.register("video", lambda ctx, p: video.render_video(self.config, self.db, p["session_id"], ctx, p.get("mode", "ambient"), p))
+        self.jobs.register("vision_dataset", self._vision_dataset_job)
         try:                                                                         # alte Ablageorte -> ai_models/<modell>/
             self.storage_moved = {"models": looks.migrate_to_models(self.config, self.db), **looks.migrate_storage(self.config, self.db)}
         except Exception as error: self.storage_moved = {}; logging.getLogger("asmrai").error("Migration der Personen-Dateien fehlgeschlagen: %s", error, exc_info=True)
         self.resumed_jobs = self.jobs.resume()
+
+    def _normalize_saved_trigger_libraries(self) -> int:
+        """Migrate every existing creator library, not only the open tab.
+
+        Older profiles may retain duplicate confirmed names or a semantic name
+        paired with the former coarse tapping recipe.  Apply the same merge
+        and semantic recipe repair to all persisted profiles at startup.
+        """
+        from .triggers import normalize_saved_library
+        changed = 0
+        for row in self.db.query("SELECT creator_id,data FROM profiles"):
+            profile = json.loads(row["data"])
+            library = profile.get("trigger_library") or []
+            if not library: continue
+            normalized = normalize_saved_library(self.db, int(row["creator_id"]), library)
+            if dumps(normalized) == dumps(library): continue
+            profile["trigger_library"] = normalized
+            self.db.execute("UPDATE profiles SET data=?,updated=? WHERE creator_id=?", (dumps(profile), time.time(), row["creator_id"]))
+            changed += 1
+        if changed: logging.getLogger("asmrai").info("%d gespeicherte Triggerbibliothek(en) normalisiert", changed)
+        return changed
+
+    def _rebuild_profile_job(self, ctx, params: dict) -> None:
+        creator_id = int(params["creator_id"])
+        ctx.log("Stilwerte und Triggerbibliothek werden aus den vorhandenen Analysemerkmalen neu berechnet …")
+        build_profile(self.db, creator_id)
+        ctx.progress(1.0, "Profil und Triggerbibliothek aktualisiert.")
 
     # -- Creators -----------------------------------------------------------------------------
     def add_creator(self, name: str, source_dir: str, notes: str = "") -> dict:
@@ -113,7 +145,54 @@ class App:
         row["transcript"] = {"language": transcript["language"], "words": transcript["words"], "segments": json.loads(transcript["data"])["segments"]} if transcript else None
         visual = self.config.work / str(video_id) / "visual.json"
         row["visual"] = json.loads(visual.read_text(encoding="utf-8")) if visual.exists() else None
+        vision_file = self.config.work / str(video_id) / "vision.json"
+        vision = json.loads(vision_file.read_text(encoding="utf-8")) if vision_file.exists() else {}
+        reviewed = {x["frame_index"]: x for x in self.db.query("SELECT frame_index,labels,approved FROM vision_labels WHERE video_id=?", (video_id,))}
+        row["vision"] = {**vision, "frames": [{**frame, "frame_index": int(frame.get("frame_index", index)), "review": ({**reviewed[int(frame.get("frame_index", index))], "labels": json.loads(reviewed[int(frame.get("frame_index", index))]["labels"])} if int(frame.get("frame_index", index)) in reviewed else None)} for index, frame in enumerate(vision.get("frames", []))]}
         return row
+
+    def save_vision_label(self, video_id: int, frame_index: int, labels: dict, approved: bool) -> dict:
+        from .vision import clean_label
+        video = self.db.one("SELECT duration FROM videos WHERE id=?", (video_id,))
+        if not video: raise KeyError("Video nicht gefunden")
+        vision_file = self.config.work / str(video_id) / "vision.json"
+        frames = json.loads(vision_file.read_text(encoding="utf-8")).get("frames", []) if vision_file.exists() else []
+        if frame_index < 0 or frame_index >= len(frames): raise ValueError("Vision-Frame nicht gefunden")
+        clean = clean_label(labels)
+        now = time.time()
+        self.db.execute("INSERT INTO vision_labels(video_id,frame_index,frame_time,labels,approved,created,updated) VALUES(?,?,?,?,?,?,?) "
+                        "ON CONFLICT(video_id,frame_index) DO UPDATE SET labels=excluded.labels,approved=excluded.approved,updated=excluded.updated",
+                        (video_id, frame_index, float(frames[frame_index].get("t", 0)), dumps(clean), int(approved), now, now))
+        return {"frame_index": frame_index, "labels": clean, "approved": bool(approved)}
+
+    def vision_dataset_status(self) -> dict:
+        approved = self.db.one("SELECT COUNT(*) AS n FROM vision_labels WHERE approved=1")["n"]
+        total = self.db.one("SELECT COUNT(*) AS n FROM vision_labels")["n"]
+        target = self.config.data / "datasets" / "vision" / "labels.jsonl"
+        return {"reviewed": total, "approved": approved, "dataset": "data/datasets/vision/labels.jsonl", "ready": target.exists()}
+
+    def export_vision_dataset(self, ctx=None) -> dict:
+        """Write only explicitly approved local labels as JSONL for a later VLM/LoRA fine-tune."""
+        rows = self.db.query("SELECT l.video_id,l.frame_index,l.frame_time,l.labels,v.path FROM vision_labels l JOIN videos v ON v.id=l.video_id WHERE l.approved=1 ORDER BY l.video_id,l.frame_index")
+        if not rows: raise ValueError("Noch keine bestätigten Vision-Labels. Erst Frames prüfen und bestätigen.")
+        folder = self.config.data / "datasets" / "vision"; folder.mkdir(parents=True, exist_ok=True)
+        target = folder / "labels.jsonl"; count = 0
+        with target.open("w", encoding="utf-8") as out:
+            for row in rows:
+                image = self.config.work / str(row["video_id"]) / "vision" / f"{row['frame_index']}.jpg"
+                if not image.is_file(): continue
+                labels = json.loads(row["labels"])
+                # A generic scene description trains categories, never identity or biometric attributes.
+                prompt = json.dumps(labels, ensure_ascii=False)
+                out.write(json.dumps({"image": str(image), "messages": [{"role": "user", "content": "Label this ASMR frame by visible actions and objects. JSON only."}, {"role": "assistant", "content": prompt}]}, ensure_ascii=False) + "\n")
+                count += 1
+                if ctx: ctx.progress(count / max(len(rows), 1), f"{count}/{len(rows)} bestätigte Frames")
+        if not count: raise ValueError("Die bestätigten Keyframes sind nicht mehr vorhanden. Vision-Analyse erneut ausführen.")
+        return {"frames": count, "dataset": str(target)}
+
+    def _vision_dataset_job(self, ctx, params) -> None:
+        result = self.export_vision_dataset(ctx)
+        ctx.log(f"Vision-Trainingsdatensatz erstellt: {result['frames']} Frames – {result['dataset']}")
 
     def video_series(self, video_id: int, points: int = 600) -> dict:
         import numpy as np
@@ -132,7 +211,10 @@ class App:
         style_source, fusion = str(data.get("style_source") or ""), None
         if style_source.isdigit(): data = {**data, "creator_id": int(style_source)}
         if persona:   # Person liefert Stimme, Aussehen, Bild, Trigger-Repertoire und (falls gesetzt) den Stil
-            data = {**data, "voice": data.get("voice") or persona["voice"],         # ausdruecklich gewaehlte Stimme hat Vorrang vor der des Modells
+            # A weighted XTTS-latent blend remains an optional creative choice,
+            # never a default that can replace an intelligible source voice.
+            persona_voice = persona["voice"] if not str(persona.get("voice") or "").startswith("blend:") else None
+            data = {**data, "voice": data.get("voice") or persona_voice,             # ausdruecklich gewaehlte Stimme hat Vorrang vor der des Modells
                      "creator_id": persona["style_creator_id"] or data.get("creator_id"),
                     "triggers": json.loads(persona["triggers"] or "[]") or data.get("triggers")}
         creator_id = data.get("creator_id")
@@ -141,16 +223,74 @@ class App:
             if persona and get_fusion(self.db, persona["slug"]): fusion, creator_id = persona["slug"], None            # Fusion aller Creator hat Vorrang vor dem Einzelstil
             elif style_source == "fusion": raise ValueError("Fuer dieses AI-Modell wurde noch kein Stil verschmolzen (Tab Personen -> Imaginaeren Creator bauen).")
         if creator_id and not self.db.one("SELECT 1 AS x FROM creators WHERE id=?", (creator_id,)): raise ValueError("Creator nicht gefunden.")
-        params = {"duration_min": max(0.5, min(float(data.get("duration_min", 10)), 120)), "seed": int(data.get("seed") or int(time.time()) % 100000),
-                  "language": data.get("language", "en"), "theme": str(data.get("theme", ""))[:300], "speech": bool(data.get("speech", True)),
-                  "speech_share": data.get("speech_share"), "whisper": float(data.get("whisper", 0.85)), "voice": data.get("voice"),
-                  "triggers": data.get("triggers"), "materials": data.get("materials"), "pace": float(data.get("pace", 1.0)), "target_db": float(data.get("target_db", -26)),
+        seed = int(data.get("seed") or int(time.time()) % 100000)
+        # An empty style means random valid creator style for a plain session.
+        # A selected persona keeps its own style/fusion preference above.
+        if not creator_id and not persona and not style_source:
+            candidates = [c for c in self.creators() if c.get("has_profile")]
+            if candidates: creator_id = random.Random(seed).choice(candidates)["id"]
+        creator = self.db.one("SELECT * FROM creators WHERE id=?", (creator_id,)) if creator_id else None
+        voice_id = data.get("voice") or None
+        if not voice_id and creator:
+            own = self.db.one("SELECT consent FROM voices WHERE slug=?", (f"{creator['slug']}-ref",))
+            if own and own["consent"]: voice_id = f"own:{creator['slug']}-ref"
+        if not voice_id:
+            available = voices.list_voices(self.config, self.db)
+            # A single consented reference preserves timbre better than a
+            # mean of several XTTS speaker embeddings.
+            eligible = [v["id"] for v in available if v.get("consent") and v.get("kind") == "own"]
+            if not eligible: eligible = [v["id"] for v in available if v.get("consent") and v.get("kind") == "builtin"]
+            voice_id = random.Random(seed + 17).choice(eligible) if eligible else None
+        face_ref = data.get("face_ref") if data.get("face_ref") in self.characters() else None
+        if not face_ref and creator:
+            refs = sorted(p.name for p in self.config.characters.glob(f"{creator['slug']}_face_*.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+            if refs: face_ref = random.Random(seed + 29).choice(refs)
+        auto_themes = ["cozy late-night studio", "quiet rain room", "warm candle-lit reading nook", "soft twilight bedroom"]
+        theme = str(data.get("theme", "")).strip()[:300] or random.Random(seed + 41).choice(auto_themes)
+        requested_whisper = data.get("whisper")
+        # A consented creator reference is normally already whispered.  The
+        # old 0.85 spectral-noise conversion destroyed its timbre.
+        whisper = float(requested_whisper) if requested_whisper not in (None, "") else 0.0
+        trigger_names = [str(x)[:80] for x in (data.get("trigger_names") or []) if str(x).strip()][:32]
+        # Resolve selected recipes with the chosen style first, then all other
+        # creator profiles.  This preserves a cross-creator checkbox choice.
+        from .triggers import is_generatable_library_entry
+        matched_recipes, requested_names, found_names = [], set(trigger_names), set()
+        profile_order = ([creator] if creator else []) + [c for c in self.creators() if not creator or c["id"] != creator["id"]]
+        for source in profile_order:
+            for entry in (get_profile(self.db, source["id"]) or {}).get("trigger_library", []):
+                if entry.get("name") in requested_names and is_generatable_library_entry(entry):
+                    # Keep collecting identically named entries from every
+                    # creator.  They represent additional observations, not
+                    # competing first-match choices.
+                    matched_recipes.append(entry)
+                    found_names.add(entry["name"])
+        if not trigger_names:
+            raise ValueError("Mindestens einen zuvor erkannten Audio-Trigger aus der Triggerbibliothek auswählen.")
+        missing_names = sorted(requested_names - found_names)
+        if missing_names:
+            raise ValueError("Nicht mehr in der Triggerbibliothek: " + ", ".join(missing_names))
+        from .triggers import merge_libraries
+        selected_recipes = merge_libraries([(matched_recipes, 1.0)], top=max(16, len(trigger_names)))
+        if not selected_recipes:
+            raise ValueError("Kein auswählbarer Bibliotheks-Trigger vorhanden.")
+        # Sessions are driven only by confirmed, concrete library recipes;
+        # broad legacy categories cannot create an unrecognised sound.
+        data = {**data, "triggers": sorted({entry["recipe"]["kind"] for entry in selected_recipes})}
+        params = {"duration_min": max(0.5, min(float(data.get("duration_min", 10)), 120)), "seed": seed,
+                  "language": data.get("language", "en"), "theme": theme, "speech": bool(data.get("speech", True)),
+                  "speech_share": data.get("speech_share"), "voice": voice_id,
+                  "triggers": data.get("triggers"), "trigger_names": trigger_names, "selected_trigger_recipes": selected_recipes,
+                  "visual_triggers": [str(x)[:80] for x in (data.get("visual_triggers") or []) if str(x).strip()][:16],
+                  "materials": [str(x) for x in (data.get("materials") or []) if str(x) in {"wood", "plastic", "glass", "nails", "metal", "skin", "sticky"}] or None, "pace": float(data.get("pace", 1.0)), "trigger_length_scale": max(1.0, min(float(data.get("trigger_length_scale", 1.8)), 4.0)), "target_db": float(data.get("target_db", -26)),
                   "relax": float(data["relax"]) if data.get("relax") not in (None, "") else None, "style": data.get("style") or None, "hair": data.get("hair") or None,
-                  "face_ref": data.get("face_ref") if data.get("face_ref") in self.characters() else None,
+                  "face_ref": face_ref,
                   "fusion": fusion, "persona": persona["slug"] if persona else None, "appearance": persona["appearance"] if persona else "", "character": persona["image"] if persona else None,
                   "personality": persona["personality"] if persona else "", "catchphrases": json.loads(persona["catchphrases"] or "[]") if persona else [],
-                  "setting": persona["setting"] if persona else ""}
-        name = (data.get("name") or "").strip() or f"Session {time.strftime('%d.%m. %H:%M')}"
+                  "setting": persona["setting"] if persona else "", "whisper": max(0.0, min(0.55, whisper))}
+        chosen = params["trigger_names"] or params["visual_triggers"]
+        style_name = creator["name"] if creator else (persona["name"] if persona else "Original")
+        name = (data.get("name") or "").strip() or f"{style_name} · {(chosen[0].replace('_', ' ') if chosen else 'ASMR Session')}"
         sid = self.db.execute("INSERT INTO sessions(creator_id,name,params,status,created,updated) VALUES(?,?,?,?,?,?)",
                               (creator_id, name, dumps(params), "planned", time.time(), time.time()))
         session = self.db.one("SELECT * FROM sessions WHERE id=?", (sid,))
@@ -161,9 +301,37 @@ class App:
         session = self.db.one("SELECT * FROM sessions WHERE id=?", (session_id,))
         params = json.loads(session["params"])
         if seed is not None: params["seed"] = int(seed)
-        self.db.execute("UPDATE sessions SET params=?, plan=NULL, status='planned' WHERE id=?", (dumps(params), session_id))
+        # A revised plan must not retain an old audio/video path: otherwise
+        # the dashboard can play media rendered for a different plan.
+        self.db.execute("UPDATE sessions SET params=?, plan=NULL, status='planned', audio_path=NULL, video_path=NULL, error=NULL, updated=? WHERE id=?", (dumps(params), time.time(), session_id))
         session = self.db.one("SELECT * FROM sessions WHERE id=?", (session_id,))
         self.db.execute("UPDATE sessions SET plan=? WHERE id=?", (dumps(generate.make_plan(self.config, self.db, session)), session_id))
+        return self.session(session_id)
+
+    def update_plan_durations(self, session_id: int, durations: list[object]) -> dict:
+        """Persist user-resized timeline segments and invalidate stale renders.
+
+        The total running time is deliberately controlled by the client-side
+        adjacent resize gesture.  Server-side validation still prevents a
+        malformed request from creating zero/negative or unreasonable clips.
+        """
+        session = self.db.one("SELECT * FROM sessions WHERE id=?", (session_id,))
+        if not session: raise KeyError("Session nicht gefunden")
+        plan = json.loads(session["plan"] or "[]")
+        if not isinstance(durations, list) or len(durations) != len(plan):
+            raise ValueError("Die Anzahl der Segmentdauern stimmt nicht mit dem Plan überein.")
+        cursor = 0.0
+        for item, raw in zip(plan, durations):
+            try: duration = round(float(raw), 2)
+            except (TypeError, ValueError): raise ValueError("Ungültige Segmentdauer.") from None
+            if not 0.25 <= duration <= 600:
+                raise ValueError("Eine Segmentdauer muss zwischen 0,25 und 600 Sekunden liegen.")
+            item["start"] = round(cursor, 2); item["duration"] = duration; cursor += duration
+        # Existing media belongs to a different timing plan. Keep its files on
+        # disk but detach them from the session so it can never be played as
+        # if it matched the edited timeline.
+        self.db.execute("UPDATE sessions SET plan=?,status='planned',audio_path=NULL,video_path=NULL,error=NULL,updated=? WHERE id=?",
+                        (dumps(plan), time.time(), session_id))
         return self.session(session_id)
 
     def session(self, session_id: int) -> dict:
@@ -206,7 +374,7 @@ class App:
     def start_assets(self, creator_id: int, action: str) -> int:
         kind = "face" if action.startswith("face") else "voice"
         creator = assets.require_consent(self.db, creator_id, kind)       # sofort ablehnen statt erst im Job
-        labels = {"voice_refs": "Referenzstimme", "voice_dataset": "Stimm-Datensatz", "face_refs": "Gesichts-Referenzen"}
+        labels = {"voice_refs": "Referenzstimme", "voice_dataset": "Stimm-Datensatz", "voice_train": "XTTS-Fine-Tuning", "face_refs": "Gesichts-Referenzen"}
         if action not in labels: raise ValueError("Unbekannte Aktion.")
         return self.jobs.submit("assets", f"{labels[action]}: {creator['name']}", {"creator_id": creator_id, "action": action})
 
@@ -259,10 +427,10 @@ class App:
             own = [v["id"] for v in voices.list_voices(self.config, self.db) if v["kind"] == "own" and v["consent"]]
             if own:
                 sources = [{"voice": v, "weight": 1.0} for v in own] + [{"voice": f"builtin:{self.config.get('xtts', 'default_speaker', 'Claribel Dervla')}", "weight": 0.25}]
-                blend.create_blend(self.config, self.db, slug, "Fusion-Stimme", sources, params.get("relax", 0.6), True, ctx)
+                blend.create_blend(self.config, self.db, slug, "Fusion-Stimme", sources, min(0.12, params.get("relax", 0.08)), False, ctx)
             else: ctx.log("  Keine freigegebene eigene Stimme vorhanden - uebersprungen (erst 'Referenzstimme erzeugen' bei den Creatorn).", logging.WARNING)
         ctx.progress(0.95); looks.export_person(self.config, self.db, slug)
-        ctx.log("Schritt 3/3: Fertig - im Generator ist der Stil jetzt automatisch 'Fusion' und die Stimme die des Modells.")
+        ctx.log("Schritt 3/3: Fertig - im Generator ist der Stil jetzt automatisch 'Fusion'. Die Stimmenmischung bleibt optional, damit sie keine hochwertige Referenzstimme ersetzt.")
 
     # -- Stimmen mischen -------------------------------------------------------------------------
     def _voice_blend_job(self, ctx, params) -> None:
@@ -281,6 +449,59 @@ class App:
         name = (data.get("name") or "").strip() or "Entspannter Mix"
         return self.jobs.submit("voice_blend", f"Stimme mischen: {name} ({slug})", {"slug": slug, "name": name, "sources": sources, "relax": float(data.get("relax", 0.5)),
                                                                                   "set_default": bool(data.get("set_default", True)), "language": data.get("language", "en")})
+
+    def manage_generated_voice(self, voice_id: str, action: str) -> dict:
+        """Delete or rebuild only generated voice artefacts, never consent references.
+
+        ``own:`` rows are original, consent-backed references and deliberately
+        stay on their existing explicit delete route.  A blend can be rebuilt
+        from its stored, consent-checked recipe.  A trained XTTS model is
+        rebuilt by queuing a fresh training run for its source creator.
+        """
+        kind, sep, ref = str(voice_id).partition(":")
+        if not sep or kind not in {"blend", "trained"}:
+            raise ValueError("Nur erzeugte Mix- oder XTTS-Fine-Tuning-Stimmen können hier verwaltet werden.")
+        if action not in {"delete", "regenerate"}:
+            raise ValueError("Unbekannte Stimmen-Aktion.")
+        if kind == "blend":
+            model_slug, slash, mix = ref.partition("/")
+            if not slash or not model_slug or not mix:
+                raise ValueError("Ungültige Mix-Stimme.")
+            folder = blend.blend_dir(self.config, model_slug, mix)
+            meta_file = folder / "blend.json"
+            if not meta_file.is_file():
+                raise ValueError("Mix-Rezept nicht gefunden.")
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if action == "delete":
+                shutil.rmtree(folder)
+                self.db.execute("UPDATE personas SET voice_model=NULL, voice=? WHERE slug=? AND (voice_model=? OR voice=?)",
+                                (f"builtin:{self.config.get('xtts', 'default_speaker', 'Claribel Dervla')}", model_slug, voice_id, voice_id))
+                looks.export_person(self.config, self.db, model_slug)
+                return {"deleted": voice_id}
+            blend.validate_sources(self.db, list(meta.get("sources") or []))
+            job = self.jobs.submit("voice_blend", f"Stimme neu erzeugen: {meta.get('name', mix)} ({model_slug})", {
+                "slug": model_slug, "name": meta.get("name", mix), "sources": meta["sources"],
+                "relax": float(meta.get("relax", 0.08)), "set_default": True, "language": meta.get("language", "en"),
+            })
+            return {"job": job}
+
+        # Trained voices are one output folder per consent-backed Creator.
+        slug = ref.strip()
+        creator = self.db.one("SELECT id,name FROM creators WHERE slug=?", (slug,))
+        if not creator:
+            raise ValueError("Ursprünglicher Creator für das XTTS-Modell nicht gefunden.")
+        output = self.config.data / "voice_models" / f"{slug}-xtts"
+        if action == "delete":
+            shutil.rmtree(output, ignore_errors=True)
+            voices._trained_models.pop(slug, None)
+            self.db.execute("UPDATE personas SET voice_model=NULL, voice=? WHERE voice_model=? OR voice=?",
+                            (f"builtin:{self.config.get('xtts', 'default_speaker', 'Claribel Dervla')}", voice_id, voice_id))
+            return {"deleted": voice_id}
+        # A new run must not accidentally expose an old manifest after a failed
+        # trainer process. The reference/dataset stay intact and are reused.
+        shutil.rmtree(output, ignore_errors=True)
+        voices._trained_models.pop(slug, None)
+        return {"job": self.start_assets(int(creator["id"]), "voice_train")}
 
     # -- AI-Modelle (ai_models/<modell>/: Bilder + _data) -------------------------------------------
     def models_overview(self) -> dict:
@@ -397,13 +618,96 @@ class App:
         checks["xtts_model"] = "ok" if (cfg.path("xtts", "model_dir") / "model.pth").exists() else None
         checks["whisper_cache"] = str(cfg.path("whisper", "cache")) if cfg.path("whisper", "cache").exists() else None
         import urllib.request
-        from .comfy import state
-        comfy_state = state(cfg.get("comfyui", "api_url", "http://127.0.0.1:8188"))
+        from .comfy import api_url, state
+        comfy_state = state(api_url(cfg))
         checks["comfyui"] = None if comfy_state == "nicht erreichbar" else ("erreichbar" if comfy_state == "laeuft" else comfy_state)
         try: urllib.request.urlopen(cfg.get("llm", "base_url", "") + "/health", timeout=2); checks["llm"] = "erreichbar"
         except Exception: checks["llm"] = None
+        try: urllib.request.urlopen(cfg.get("vision", "base_url", "") + "/health", timeout=2); checks["vision"] = "erreichbar"
+        except Exception: checks["vision"] = None
         return checks
 
     def overview(self) -> dict:
         return {"creators": self.creators(), "sessions": len(self.db.query("SELECT id FROM sessions")), "jobs": self.jobs.active(),
                 "voices": len(voices.list_voices(self.config, self.db))}
+
+    def detected_triggers(self) -> list[dict]:
+        """Recognised audio and visual triggers, preserved per creator for review and generation."""
+        from .triggers import is_generatable_library_entry
+        result = []
+        for creator in self.creators():
+            profile = get_profile(self.db, creator["id"]) or {}
+            result.append({"id": creator["id"], "name": creator["name"],
+                           "audio": [entry for entry in (profile.get("trigger_library") or []) if is_generatable_library_entry(entry)],
+                           "visual": (profile.get("visual_triggers") or {}).get("triggers") or {}})
+        return result
+
+    def rebuild_profile(self, creator_id: int) -> int:
+        if not self.db.one("SELECT id FROM creators WHERE id=?", (creator_id,)): raise ValueError("Creator nicht gefunden.")
+        return self.jobs.submit("profile", f"Stil/Triggerbibliothek neu berechnen: {self.db.one('SELECT name FROM creators WHERE id=?', (creator_id,))['name']}", {"creator_id": creator_id})
+
+    def rename_trigger(self, creator_id: int, previous_name: str, requested_name: str) -> dict:
+        """Rename a confirmed library entry; analysis measurements stay unchanged."""
+        from .triggers import trigger_slug
+        profile = get_profile(self.db, creator_id)
+        if not profile: raise ValueError("Kein Stil-Profil vorhanden.")
+        library = profile.get("trigger_library") or []
+        if previous_name not in {entry.get("name") for entry in library}: raise ValueError("Trigger ist nicht in der Bibliothek.")
+        name = trigger_slug(requested_name)
+        # A visible library row can already represent several measured source
+        # clusters.  Rename *all* of those source mappings together; updating
+        # only the first row made a merged trigger split apart after the next
+        # profile rebuild.
+        source_rows = self.db.query("SELECT source_name FROM trigger_name_overrides WHERE creator_id=? AND custom_name=?", (creator_id, previous_name))
+        source_names = [row["source_name"] for row in source_rows] or [previous_name]
+        for source_name in source_names:
+            self.db.execute("INSERT OR REPLACE INTO trigger_name_overrides(creator_id,source_name,custom_name,updated) VALUES(?,?,?,?)", (creator_id, source_name, name, time.time()))
+        from .triggers import semantic_recipe
+        for entry in library:
+            if entry.get("name") == previous_name:
+                entry["name"] = name; entry["recipe"] = semantic_recipe(name, entry.get("recipe") or {}, entry.get("descriptors"))
+        from .triggers import merge_library_entries
+        profile["trigger_library"] = merge_library_entries(library)
+        self.db.execute("UPDATE profiles SET data=?,updated=? WHERE creator_id=?", (dumps(profile), time.time(), creator_id))
+        return {"name": name, "merged": len(profile["trigger_library"]) < len(library), "sources": len(source_names)}
+
+    def _train_trigger_job(self, ctx, params: dict) -> None:
+        """CPU-safe input-feature fitting. It has no deadline and is cancellable."""
+        creator_id, name = int(params["creator_id"]), str(params["name"])
+        profile = get_profile(self.db, creator_id) or {}
+        entry = next((item for item in profile.get("trigger_library", []) if item.get("name") == name), None)
+        if not entry:
+            raise ValueError("Trigger ist nicht in der Bibliothek.")
+        ctx.log(f"Input-Feature-Training für Trigger '{name}' startet (kein Timeout) …")
+        from .triggers import semantic_recipe, merge_library_entries, train_recipe_from_examples
+        original_entry = dumps(entry)
+        trained_recipe = train_recipe_from_examples(self.db, {**entry, "recipe": semantic_recipe(name, entry.get("recipe") or {}, entry.get("descriptors"))},
+                                                       random.SystemRandom().randint(1, 2_147_483_647), config=self.config)
+        ctx.check()
+        profile = get_profile(self.db, creator_id) or {}
+        entry = next((item for item in profile.get("trigger_library", []) if item.get("name") == name), None)
+        if entry is None or dumps(entry) != original_entry:
+            raise ValueError("Trigger wurde während des Trainings verändert. Training mit dem aktuellen Bibliothekseintrag erneut starten.")
+        entry["recipe"] = trained_recipe
+        profile["trigger_library"] = merge_library_entries(profile.get("trigger_library") or [])
+        self.db.execute("UPDATE profiles SET data=?,updated=? WHERE creator_id=?", (dumps(profile), time.time(), creator_id))
+        training = entry["recipe"].get("training") or {}
+        ctx.log(f"Input-Training fertig: {training.get('examples', 0)} Beispiele, Abstand {training.get('score', '–')}")
+
+    def rebuild_trigger(self, creator_id: int, name: str) -> dict:
+        """Queue local trigger calibration instead of holding a browser request open."""
+        profile = get_profile(self.db, creator_id) or {}
+        if not any(item.get("name") == name for item in profile.get("trigger_library", [])):
+            raise ValueError("Trigger ist nicht in der Bibliothek.")
+        creator = self.db.one("SELECT name FROM creators WHERE id=?", (creator_id,)) or {"name": str(creator_id)}
+        return {"job": self.jobs.submit("trigger_train", f"Trigger-Training: {creator['name']} · {name}", {"creator_id": creator_id, "name": name})}
+
+    def generator_options(self) -> dict:
+        creators = []
+        for creator in self.creators():
+            voice = f"own:{creator['slug']}-ref"
+            row = self.db.one("SELECT consent FROM voices WHERE slug=?", (f"{creator['slug']}-ref",))
+            faces = sorted(p.name for p in self.config.characters.glob(f"{creator['slug']}_face_*.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+            creators.append({"id": creator["id"], "name": creator["name"], "voice": voice if row and row["consent"] else None,
+                             "faces": faces, "vision_frames": (get_profile(self.db, creator["id"]) or {}).get("visual_triggers", {}).get("frames", 0)})
+        return {"creators": creators, "vision": {"model": self.config.get("vision", "model"), "frames_per_video": int(self.config.get("vision", "frames_per_video", 12))}}

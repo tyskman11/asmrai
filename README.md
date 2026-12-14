@@ -6,6 +6,32 @@ ASMRAI is a local system that learns a **style profile** from videos by one or m
 
 ## Start
 
+### First local installation
+
+Clone the repository into a folder you control, install Python 3.10–3.12, and run the launcher from the project root:
+
+```text
+git clone https://github.com/tyskman11/asmrai.git
+cd asmrai
+python start.py setup --core
+python start.py
+```
+
+This creates a local virtual environment and starts the Web UI at `http://127.0.0.1:8780`. `--core` installs the base application; omit it only when the optional local AI packages are required.
+
+The repository deliberately contains no videos, audio, models, databases, generated sessions, credentials, or API keys. Add only source material you own or are authorised to use.
+
+### Optional local AI stack
+
+The default NAS configuration can share a sibling `SeriesAI` installation, ComfyUI, Whisper, and XTTS. A standalone clone does not require those components to open the Web UI, but features that depend on them need a local configuration:
+
+- set `paths.nas_root` in `config.yaml` to the local folder that may contain your own creator media, or leave it empty to remove that folder restriction;
+- install the full dependency set with `python start.py setup` when transcription, voice, or ML features are needed;
+- configure or start ComfyUI locally before selecting the ComfyUI video mode;
+- provide local Whisper and XTTS models, or explicitly enable the applicable model download options in `config.yaml`.
+
+No part of this setup connects to the author's NAS, data folders, training material, or user accounts.
+
 ```text
 python start.py            # starts the Web UI on http://127.0.0.1:8780
 python start.py doctor     # checks the environment

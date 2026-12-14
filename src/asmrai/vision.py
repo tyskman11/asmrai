@@ -15,13 +15,16 @@ from urllib.request import Request, urlopen
 from . import media
 from .config import Config
 
-TRIGGERS = ["tapping", "brushing", "mic_brushing", "scratching", "ear_massage", "ear_cleaning", "cupping", "eating", "whispering_to_camera",
-            "crinkling", "hair_play", "makeup_roleplay", "unboxing", "hand_movements", "gaming", "none"]
+TRIGGERS = ["tapping", "brushing", "mic_brushing", "scratching", "ear_massage", "ear_cleaning", "ear_licking", "ear_eating",
+            "mouth_sounds", "cupping", "eating", "whispering_to_camera", "crinkling", "hair_play", "makeup_roleplay", "unboxing",
+            "hand_movements", "gaming", "none"]
 FRAMING = ["close_up", "medium", "wide"]
 LIGHTING = ["dark", "dim", "warm", "bright", "colorful"]
 
 PROMPT = ("You label one frame of an ASMR video for a style catalog. Do NOT identify the person and do NOT describe their face or body. "
-          "Only describe what is happening and what objects are visible. Answer with JSON only, exactly this shape: "
+          "Only label an action when it is visually supported by this frame. Do not guess audio from a still image. "
+          "Use mouth_sounds only when the mouth is visibly close to a microphone or mouth-sound prop; use ear_licking or ear_eating only "
+          "when an ear-shaped binaural microphone is visibly being licked or eaten near. Answer with JSON only, exactly this shape: "
           '{"triggers": [zero to three items from ' + json.dumps(TRIGGERS) + '], "props": [up to four short object nouns], '
           '"framing": one of ' + json.dumps(FRAMING) + ', "lighting": one of ' + json.dumps(LIGHTING) + ', "setting": "two to five words"}')
 
@@ -29,12 +32,17 @@ PHRASES = {
     "tapping": "hands tapping rhythmically on {prop}", "brushing": "a soft brush slowly sweeping across {prop}",
     "mic_brushing": "a fluffy brush gently stroking a microphone", "scratching": "fingernails lightly scratching {prop}",
     "ear_massage": "hands softly massaging near a binaural microphone", "ear_cleaning": "a small soft tool gently moving near a binaural microphone",
+    "ear_licking": "an original character gently performing ear licking near an ear-shaped binaural microphone",
+    "ear_eating": "an original character carefully performing an ear eating ASMR roleplay near an ear-shaped binaural microphone",
+    "mouth_sounds": "an original character making subtle mouth sounds close to a microphone",
     "cupping": "cupped hands moving close to a binaural microphone", "eating": "a calm person quietly eating with {prop}",
     "whispering_to_camera": "a calm person whispering softly toward the camera", "crinkling": "hands slowly crinkling {prop}",
     "hair_play": "fingers gently combing through long hair", "makeup_roleplay": "a calm makeup roleplay with soft brushes and {prop}",
     "unboxing": "hands slowly unboxing {prop}", "hand_movements": "slow, gentle hand movements near the camera", "gaming": "a cozy gaming setup"}
-FOR_KIND = {"tapping": ["tapping"], "brushing": ["brushing", "mic_brushing"], "scratching": ["scratching"], "breath": ["whispering_to_camera", "hand_movements"],
-            "crinkle": ["crinkling", "unboxing"], "speech": ["whispering_to_camera"], "texture": ["hand_movements", "ear_massage", "cupping", "ear_cleaning"]}
+FOR_KIND = {"tapping": ["tapping"], "brushing": ["brushing", "mic_brushing"], "scratching": ["scratching"],
+            "breath": ["whispering_to_camera", "mouth_sounds", "hand_movements"], "mouth_sounds": ["mouth_sounds"],
+            "ear_licking": ["ear_licking"], "ear_eating": ["ear_eating"], "crinkle": ["crinkling", "unboxing"],
+            "speech": ["whispering_to_camera"], "texture": ["hand_movements", "ear_massage", "cupping", "ear_cleaning"]}
 
 
 def _post(config: Config, model: str, image: bytes) -> dict:
@@ -81,7 +89,7 @@ def analyze_video(config: Config, path: Path, duration: float, work: Path, model
         if ctx: ctx.check(); ctx.progress(k / frames)
         image = work / "vision" / f"{k}.jpg"
         if not media.extract_frame(config, path, duration * (k + 0.5) / frames, image, width=512): continue
-        try: labels.append({"t": round(duration * (k + 0.5) / frames, 1), **clean_label(_post(config, model, image.read_bytes()))})
+        try: labels.append({"frame_index": k, "t": round(duration * (k + 0.5) / frames, 1), **clean_label(_post(config, model, image.read_bytes()))})
         except Exception as error:  # noqa: BLE001 - einzelne Frames duerfen scheitern
             failures += 1
             if failures >= 3 and not labels: raise RuntimeError(f"Vision-Modell '{model}' liefert keine Antworten: {error}") from error
@@ -114,4 +122,4 @@ def build_prompt(kind: str, catalog: dict | None, rng: random.Random, theme: str
     phrase = PHRASES[trigger].format(prop=rng.choice(props))
     scene = theme.strip() or pick(catalog.get("settings", {}), "cozy room")
     return (f"{framing}, {phrase}, {scene}, {lighting} lighting, {subject.strip() or 'an original calm character'}, shallow depth of field, "
-            "very slow gentle movement, relaxing ASMR atmosphere, camera nearly static")
+            "continuous natural hand and object motion, the ASMR action visibly progresses over time, relaxing ASMR atmosphere, stable camera, no still pose")

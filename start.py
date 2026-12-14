@@ -235,7 +235,7 @@ def config_value(section: str, key: str, default: str) -> str:
 
 
 def comfyui_url() -> str:
-    return config_value("comfyui", "api_url", "http://127.0.0.1:8188").rstrip("/")
+    return config_value("comfyui", "api_url", "http://127.0.0.1:8189").rstrip("/")
 
 
 def comfyui_running(timeout: float = 5.0) -> bool:

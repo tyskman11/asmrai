@@ -49,6 +49,21 @@ def test_prioritize_moves_waiting_job_to_front(app):
     with pytest.raises(ValueError): app.jobs.prioritize(c)                                      # nur wartende Jobs
 
 
+def test_reorder_moves_one_waiting_job_and_ignores_stale_queue_entries(app):
+    gate, order = threading.Event(), []
+    def handler(ctx, p):
+        if p["name"] == "A": gate.wait(5)
+        order.append(p["name"])
+    app.jobs.register("t_prio", handler)
+    app.jobs.submit("t_prio", "A", {"name": "A"}); assert wait(lambda: app.jobs.contexts)
+    b = app.jobs.submit("t_prio", "B", {"name": "B"})
+    c = app.jobs.submit("t_prio", "C", {"name": "C"})
+    assert app.jobs.reorder(c, "up") == [c, b]
+    gate.set(); assert wait(lambda: len(order) == 3)
+    assert order == ["A", "C", "B"]
+    with pytest.raises(ValueError): app.jobs.reorder(c, "up")
+
+
 def test_running_job_pauses_for_higher_priority_and_resumes(app):
     state, order = {"i": 0}, []
     def handler(ctx, p):
@@ -72,6 +87,7 @@ def test_no_automatic_priority_and_running_jobs_resume_first(app, tmp_path):
     app.jobs.register("process", lambda ctx, p: None)
     job = app.start_process(creator["id"], {}); row = app.db.one("SELECT priority,title FROM jobs WHERE id=?", (job,))
     assert row["priority"] == 0 and "vorrangig" not in row["title"]
+    assert wait(lambda: app.db.one("SELECT status FROM jobs WHERE id=?", (job,))["status"] not in ("queued", "running"))   # sonst konkurriert der echte Job mit dem eingefuegten
     queued = app.db.execute("INSERT INTO jobs(kind,title,params,status,created,priority) VALUES('process','Q','{}','queued',0,0)")
     running = app.db.execute("INSERT INTO jobs(kind,title,params,status,created,priority) VALUES('process','R','{}','running',0,0)")
     assert [r["id"] for r in app.db.query("SELECT id FROM jobs WHERE status IN ('running','queued') ORDER BY status='running' DESC, id")][0] == running

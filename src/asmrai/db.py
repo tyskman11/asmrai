@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS personas(
 CREATE TABLE IF NOT EXISTS trigger_events(
   id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE, start REAL NOT NULL, end REAL NOT NULL, label TEXT NOT NULL, desc TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS trig_video ON trigger_events(video_id);
+CREATE TABLE IF NOT EXISTS trigger_name_overrides(
+  creator_id INTEGER NOT NULL REFERENCES creators(id) ON DELETE CASCADE, source_name TEXT NOT NULL, custom_name TEXT NOT NULL,
+  updated REAL NOT NULL, PRIMARY KEY(creator_id, source_name));
 CREATE TABLE IF NOT EXISTS styles(
   persona_slug TEXT PRIMARY KEY, weights TEXT NOT NULL, profile TEXT NOT NULL, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -51,6 +54,12 @@ CREATE TABLE IF NOT EXISTS looks(
 CREATE TABLE IF NOT EXISTS jobs(
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, params TEXT, status TEXT NOT NULL,
   progress REAL DEFAULT 0, log TEXT DEFAULT '', created REAL NOT NULL, started REAL, finished REAL);
+CREATE TABLE IF NOT EXISTS vision_labels(
+  id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  frame_index INTEGER NOT NULL, frame_time REAL NOT NULL, labels TEXT NOT NULL,
+  approved INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
+  UNIQUE(video_id, frame_index));
+CREATE INDEX IF NOT EXISTS vision_labels_video ON vision_labels(video_id);
 """
 
 
@@ -63,6 +72,28 @@ class Database:
             have = {row["name"] for row in conn.execute("PRAGMA table_info(creators)")}
             have_j = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
             if "priority" not in have_j: conn.execute("ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+            # Early versions accidentally required every custom trigger name
+            # to be unique per creator.  That made the UI button labelled
+            # "Umbenennen & zusammenführen" reject exactly the intended
+            # operation: multiple measured source clusters must be allowed to
+            # share one approved library name.  SQLite cannot drop an inline
+            # UNIQUE constraint, so replace this tiny table atomically.
+            override_indexes = conn.execute("PRAGMA index_list(trigger_name_overrides)").fetchall()
+            has_custom_unique = any(
+                row["unique"] and [column["name"] for column in conn.execute(f"PRAGMA index_info({row['name']})").fetchall()] == ["creator_id", "custom_name"]
+                for row in override_indexes
+            )
+            if has_custom_unique:
+                conn.executescript("""
+                    CREATE TABLE trigger_name_overrides_new(
+                      creator_id INTEGER NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+                      source_name TEXT NOT NULL, custom_name TEXT NOT NULL,
+                      updated REAL NOT NULL, PRIMARY KEY(creator_id, source_name));
+                    INSERT OR REPLACE INTO trigger_name_overrides_new(creator_id,source_name,custom_name,updated)
+                      SELECT creator_id,source_name,custom_name,updated FROM trigger_name_overrides;
+                    DROP TABLE trigger_name_overrides;
+                    ALTER TABLE trigger_name_overrides_new RENAME TO trigger_name_overrides;
+                """)
             have_l = {row["name"] for row in conn.execute("PRAGMA table_info(looks)")}
             if "style" not in have_l: conn.execute("ALTER TABLE looks ADD COLUMN style TEXT")
             have_p = {row["name"] for row in conn.execute("PRAGMA table_info(personas)")}

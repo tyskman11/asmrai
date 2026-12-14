@@ -17,6 +17,7 @@ whisper:
 xtts:
   model_dir: "../SeriesAI/models/tts/xtts_v2"
   default_speaker: "Claribel Dervla"   # eingebaute Stimme (keine echte Person geklont)
+  fine_tune_epochs: 10                  # CPU darf lange laufen; der Trainingsjob hat kein Timeout
 
 llm:                           # optional: llama.cpp-Server (startet SeriesAI/start.py) schreibt Fluester-Skripte; ohne LLM gibt es Textbausteine
   enabled: true
@@ -31,22 +32,30 @@ inbox:                         # Eingangsordner: neue Videos werden erkannt; die
   transcribe: true
   whisper_model: "large-v3"
 
-vision:                        # lokaler Vision-Dienst aus SeriesAI (Keyframes -> Katalog fuer Bild-Prompts)
+vision:                        # lokaler Vision-Dienst (Keyframes -> Katalog fuer Bild-Prompts)
   model: "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
   base_url: "http://127.0.0.1:11436"
-  frames_per_video: 12
+  # Mehr Proben senken die Gefahr, kurze ASMR-Handlungen zwischen zwei Keyframes
+  # zu verpassen. Reine Geraeusche werden dabei nie als sichere Bild-Tatsache ausgegeben.
+  frames_per_video: 24
   timeout_seconds: 300
 
 comfyui:                       # optional: KI-Video fuer Sessions
   autostart: true              # start.py startet ComfyUI mit, falls es nicht schon laeuft (laeuft es, bleibt es unberuehrt)
   vram_mode: "lowvram"         # lowvram | normalvram | highvram
   reserve_vram: 1              # GB, die ComfyUI fuer andere Programme (Whisper/XTTS) freilaesst
-  api_url: "http://127.0.0.1:8188"
-  root: "../00 - DO NOT LIST/ComfyUI_windows_portable/ComfyUI"
-  workflow_template: "../SeriesAI/workflows/ltx23_gguf_api.json"
-  img2video_workflow_template: "../SeriesAI/workflows/ltx23_img2video_api.json"
+  # Shared NAS renderer provided by SeriesAI. It remains loopback-only and is
+  # never exposed through the public pool.
+  api_url: "http://127.0.0.1:8189"
+  root: "../ComfyUI/ComfyUI"
+  workflow_template: "workflows/ltx23_gguf_api.json"
+  img2video_workflow_template: "workflows/ltx23_img2video_api.json"
   poll_seconds: 3
-  timeout_seconds: 7200
+  # Kein Render-Timeout: Ein Prompt bleibt wartend/aktiv, bis ComfyUI ein
+  # Ergebnis oder einen echten Fehler meldet. Abbruch erfolgt nur manuell.
+  startup_wait_seconds: 0  # 0 = ohne Zeitlimit warten; Rendern beginnt erst bei bereiter ComfyUI-API
+  startup_poll_seconds: 5
+  startup_retry_seconds: 60
   width: 768
   height: 448
   steps: 32                    # wie SeriesAI (Qualitaet vor Tempo)

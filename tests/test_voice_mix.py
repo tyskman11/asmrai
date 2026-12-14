@@ -69,8 +69,8 @@ def test_create_blend_saves_files_sets_voice_and_lists_it(tmp_path, monkeypatch)
     gpt, emb = blend.load(cfg, "mia/ruhiger-mix"); assert torch.allclose(gpt, torch.full((1, 4, 6), 2.0))
     persona = app.db.one("SELECT voice,voice_model FROM personas WHERE slug='mia'"); assert persona["voice"] == persona["voice_model"] == "blend:mia/ruhiger-mix"
     listed = [v for v in voice.list_voices(cfg, app.db) if v["kind"] == "blend"]
-    assert len(listed) == 1 and listed[0]["id"] == "blend:mia/ruhiger-mix" and listed[0]["preview"] and voice.default_relax(cfg, "blend:mia/ruhiger-mix") == 0.7
-    assert voice.default_relax(cfg, "builtin:x") == 0.3 and app.models_overview()["models"][0]["blends"] == ["ruhiger-mix"] and app.models_overview()["models"][0]["voice_model"]
+    assert len(listed) == 1 and listed[0]["id"] == "blend:mia/ruhiger-mix" and listed[0]["preview"] and voice.default_relax(cfg, "blend:mia/ruhiger-mix") == 0.12
+    assert voice.default_relax(cfg, "builtin:x") == 0.08 and app.models_overview()["models"][0]["blends"] == ["ruhiger-mix"] and app.models_overview()["models"][0]["voice_model"]
     import json
     assert json.loads((folder / "blend.json").read_text(encoding="utf-8"))["sources"][0]["owner"] == "Anna"                    # Herkunft ist dokumentiert
 
@@ -102,7 +102,7 @@ def test_generator_choices_voice_style_face_and_relax(tmp_path):
     chosen = app.create_session({"persona": "mia", "duration_min": 1, "seed": 1, "speech": False, "voice": "builtin:Claribel Dervla", "relax": 0.8,
                                  "style": "bun", "hair": "bob", "face_ref": "creator_face_00.jpg"})
     unknown = app.create_session({"persona": "mia", "duration_min": 1, "seed": 1, "speech": False, "face_ref": "../../etc/passwd"})
-    assert default["params"]["voice"] == "blend:mia/x" and default["params"]["relax"] is None                     # Modell-Stimme als Standard
+    assert not default["params"]["voice"].startswith("blend:") and default["params"]["relax"] is None   # Blend nie Standard, nur ausdrueckliche Wahl
     assert chosen["params"]["voice"] == "builtin:Claribel Dervla" and chosen["params"]["relax"] == 0.8             # ausdrueckliche Wahl hat Vorrang
     assert (chosen["params"]["style"], chosen["params"]["hair"], chosen["params"]["face_ref"]) == ("bun", "bob", "creator_face_00.jpg")
     assert unknown["params"]["face_ref"] is None                                                                  # nur vorhandene Referenzen

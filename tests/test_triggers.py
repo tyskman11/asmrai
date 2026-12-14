@@ -16,6 +16,26 @@ from asmrai.synth import dsp  # noqa: E402
 SR = 22050
 
 
+def test_decay_energy_roundoff_stays_real(monkeypatch):
+    from scipy import ndimage
+    original_filter = ndimage.uniform_filter1d
+
+    def rounded_filter(values, size, *args, **kwargs):
+        result = original_filter(values, size, *args, **kwargs)
+        if size == int(SR * 0.005):
+            result = result.copy()
+            result[::3] = -1e-18
+        return result
+
+    monkeypatch.setattr(ndimage, "uniform_filter1d", rounded_filter)
+    samples = np.zeros(SR * 2, dtype=np.float32)
+    for offset in range(1000, len(samples) - 200, SR // 4):
+        samples[offset:offset + 200] = np.hanning(200) * 0.1
+    measured = triggers.descriptors(samples, SR)
+    assert measured is not None
+    assert np.isfinite(measured["decay_ms"]) and measured["decay_ms"] >= 0
+
+
 def tap_audio(material, rate=3.0, seconds=6.0, seed=5, hum=True):
     x = dsp.resample(dsp.tapping(seconds, rate, material, 1.0, seed), dsp.SR, SR); x = x / (np.abs(x).max() + 1e-9) * 0.3
     if hum: x = x + 0.02 * np.sin(2 * np.pi * 120 * np.arange(len(x)) / SR) + 0.004 * np.random.default_rng(0).standard_normal(len(x))   # Brummen + Rauschen
@@ -78,6 +98,22 @@ def test_same_material_clusters_get_distinguishing_names(tmp_path):
     add_events(app, creator["id"], video, "wood", 14, rate=1.2); add_events(app, creator["id"], video, "wood", 14, rate=5.0, start=100)       # gleiches Material, anderes Tempo
     names = [t["name"] for t in triggers.build_library(app.db, creator["id"])]
     assert len(names) == len(set(names))                                                                  # nie doppelte Namen
+
+
+def test_new_creator_keeps_confirmed_sticky_recipe_after_profile_rebuild(tmp_path):
+    """A confirmation must survive the next library build for a new creator."""
+    cfg, app = make(tmp_path); src = tmp_path / "v"; src.mkdir(); (src / "a.mp4").write_bytes(b"x")
+    creator = app.add_creator("C", str(src))
+    original = {"name": "tapping_nails", "kind": "tapping", "label": "tapping", "share": 1.0, "segments": 5,
+                "examples": [], "descriptors": {},
+                "recipe": {"kind": "tapping", "material": "nails", "centroid": 3000, "onset_rate": 2.0, "rate_cv": 0.5,
+                           "decay_ms": 45, "resonance_hz": 5200, "level_db": -35, "width": 0.8}}
+    app.db.execute("INSERT INTO profiles(creator_id,data,updated) VALUES(?,?,?)", (creator["id"], json.dumps({"trigger_library": [original]}), time.time()))
+    result = app.rename_trigger(creator["id"], "tapping_nails", "tapping_sticky")
+    assert result["name"] == "tapping_sticky"
+    # The next source-library build must use the stored source override too.
+    rebuilt = triggers.apply_name_overrides(app.db, creator["id"], [json.loads(json.dumps(original))])
+    assert rebuilt[0]["name"] == "tapping_sticky" and rebuilt[0]["recipe"]["material"] == "sticky"
 
 
 def test_merge_libraries_weights_and_dedupes():

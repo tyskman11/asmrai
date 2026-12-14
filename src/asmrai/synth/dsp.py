@@ -13,8 +13,12 @@ SR = 44100
 # Material -> (Grundfrequenzen Hz, Abklingzeit s, Klickanteil)
 MATERIALS = {
     "wood": ([420, 910, 1650], 0.045, 0.5), "plastic": ([1100, 2300, 3900], 0.020, 0.7),
-    "glass": ([2600, 5200, 7400], 0.090, 0.4), "nails": ([3400, 6100, 9000], 0.012, 0.9),
+    "glass": ([2600, 5200, 7400], 0.090, 0.4), "nails": ([900, 2200, 3600], 0.003, 1.0),
     "metal": ([1800, 3900, 6700], 0.140, 0.3), "skin": ([220, 520], 0.030, 0.3),
+    # A damped phone case/screen contact: deliberately low and short, unlike glass.
+    "phone": ([320, 680, 1200], 0.022, 0.13),
+    # Adhesive/gel contact: soft and damped, never a fingernail click.
+    "sticky": ([180, 420, 760], 0.050, 0.05),
 }
 
 
@@ -58,8 +62,23 @@ def tap(rng: np.random.Generator, material: str, strength: float = 1.0, pitch: f
     n = int(SR * decay * 6); t = np.arange(n) / SR
     body = sum(rng.uniform(0.5, 1.0) / (i + 1) * np.sin(2 * np.pi * f * pitch * rng.uniform(0.98, 1.02) * t) * np.exp(-t / (decay / (1 + i * 0.5)))
                for i, f in enumerate(freqs))
-    burst = _highpass(rng.standard_normal(n), 1500) * np.exp(-t / 0.003) * click
-    hit = (body + burst)
+    # A hard high-pass burst made every material unrealistically bright.  The
+    # spectral centre of a confirmed recipe has to remain audible in the demo.
+    burst = _bandpass(rng.standard_normal(n), 280, 7800 / max(pitch, 0.7)) * np.exp(-t / 0.003) * click
+    # Fingernails are a short dry contact sound, not a resonant glass bell.
+    # Do not retain any sinusoidal modal body here: even a very short high
+    # sine tail is perceived as glass after normalisation.
+    if material == "nails":
+        contact = _bandpass(rng.standard_normal(n), 400, 5000 / max(pitch, 0.7)) * np.exp(-t / 0.00115)
+        scrape = _bandpass(rng.standard_normal(n), 800, 5600 / max(pitch, 0.7)) * np.exp(-t / 0.0022) * 0.18
+        hit = burst * 0.7 + contact + scrape
+    elif material == "sticky":
+        # A sticky contact has a rounded pressure/release envelope and a low
+        # damped body.  Do not use the bright hard attack of a nail tap.
+        pressure = _bandpass(pink_noise(n, rng), 80, 1700 / max(pitch, 0.7)) * np.exp(-t / 0.030)
+        release = _bandpass(rng.standard_normal(n), 120, 1100 / max(pitch, 0.7)) * np.exp(-t / 0.055) * 0.20
+        hit = body * 0.24 + pressure * 0.66 + release
+    else: hit = body + burst
     return _fade(hit / (np.max(np.abs(hit)) + 1e-9) * strength, 2)
 
 
@@ -85,24 +104,39 @@ def stroke_envelope(n: int, rng: np.random.Generator, min_s: float, max_s: float
     return env
 
 
-def brushing(duration: float, centroid: float, seed: int) -> np.ndarray:
+def brushing(duration: float, centroid: float, rate: float, seed: int) -> np.ndarray:
     """Mikro-Buerstengeraeusch: schmalbandiges Rauschen mit Strich-Huellkurve und feiner Borsten-Textur."""
     rng = _rng(seed); n = int(duration * SR)
-    base = _bandpass(rng.standard_normal(n), max(300, centroid * 0.45), centroid * 2.2)
+    base = _bandpass(rng.standard_normal(n), max(150, centroid * 0.12), centroid * 0.78)
     grain = (rng.random(n) < 0.015).astype(float) * rng.standard_normal(n)
-    grain = _bandpass(grain, 1500, 9000) * 2.0
-    return (base + grain * 0.6) * stroke_envelope(n, rng, 0.6, 1.8)
+    grain = _bandpass(grain, max(350, centroid * 0.32), centroid * 0.92) * 0.75
+    # The profile's onset rate is the stroke cadence.  Fixed multi-second
+    # envelopes made every brush preview sound like one continuous wash.
+    cadence = max(0.35, min(rate, 5.0))
+    return (base + grain * 0.25) * stroke_envelope(n, rng, max(0.10, 0.42 / cadence), max(0.20, 1.05 / cadence), max(0.03, 0.25 / cadence))
 
 
-def scratching(duration: float, centroid: float, seed: int) -> np.ndarray:
+def scratching(duration: float, centroid: float, rate: float, seed: int) -> np.ndarray:
+    """Soft fibrous scratch strokes, calibrated away from bright click/tap spectra."""
     rng = _rng(seed); n = int(duration * SR)
-    body = _bandpass(rng.standard_normal(n), max(900, centroid * 0.8), min(12000, centroid * 3.0))
-    modulation = 0.6 + 0.4 * np.sin(2 * np.pi * rng.uniform(18, 40) * np.arange(n) / SR)   # feine Kratzer-Textur
-    return body * modulation * stroke_envelope(n, rng, 0.25, 0.8, 0.1)
+    # The former 0.8x..3x band was much too bright and read as a hard hit.
+    # Keep energy in the mid band and use longer, sparse fibre strokes.
+    body = _bandpass(rng.standard_normal(n), max(450, centroid * 0.32), min(7500, centroid * 1.45))
+    modulation = 0.72 + 0.28 * np.sin(2 * np.pi * rng.uniform(7, 16) * np.arange(n) / SR)
+    # Rounded short fibre contacts reproduce the original's quick decay;
+    # their sparse timing prevents a continuous brushing bed.
+    out = np.zeros(n); pos = int(rng.uniform(0.12, 0.35) * SR)
+    contact_rate = max(0.5, min(rate * 0.62, 2.4))
+    while pos < n - int(0.12 * SR):
+        length = int(rng.uniform(0.035, 0.085) * SR); end = min(n, pos + length)
+        env = np.sin(np.linspace(0, np.pi, end - pos)) ** 1.25
+        out[pos:end] += body[pos:end] * modulation[pos:end] * env
+        pos += int(rng.uniform(0.82, 1.18) / contact_rate * SR)
+    return out
 
 
-def breathing(duration: float, seed: int) -> np.ndarray:
-    rng = _rng(seed); n = int(duration * SR); noise = _bandpass(rng.standard_normal(n), 250, 2600, 2)
+def breathing(duration: float, centroid: float, seed: int) -> np.ndarray:
+    rng = _rng(seed); n = int(duration * SR); noise = _bandpass(rng.standard_normal(n), max(100, centroid * 0.22), max(450, centroid * 1.45), 2)
     env = np.zeros(n); pos = 0
     while pos < n:
         length = int(rng.uniform(1.4, 2.8) * SR); end = min(n, pos + length)
@@ -110,29 +144,160 @@ def breathing(duration: float, seed: int) -> np.ndarray:
     return noise * env
 
 
-def crinkle(duration: float, density: float, seed: int) -> np.ndarray:
+def crinkle(duration: float, density: float, centroid: float, seed: int) -> np.ndarray:
     rng = _rng(seed); n = int(duration * SR); out = np.zeros(n)
     cluster = 0
-    for i in np.sort(rng.integers(0, n, int(duration * density * 18))):
+    # The prior 18x density + high-pass texture became a shower of bright
+    # clicks.  Measured rustles are sparse and retain their recorded spectral
+    # centre, including dull paper/fabric variants.
+    for i in np.sort(rng.integers(0, n, max(1, int(duration * density * 0.9)))):
         if rng.random() < 0.25: cluster = int(rng.integers(3, 12))
         length = int(rng.uniform(0.002, 0.012) * SR); end = min(n, i + length)
-        out[i:end] += _highpass(rng.standard_normal(end - i), 2500) * np.exp(-np.arange(end - i) / (length / 3)) * rng.uniform(0.2, 1.0)
+        tone = _bandpass(pink_noise(end - i, rng), max(90, centroid * 0.10), min(10000, centroid * 1.15))
+        out[i:end] += tone * np.exp(-np.arange(end - i) / (length / 2.3)) * rng.uniform(0.2, 1.0)
         if cluster: cluster -= 1
     return out
 
 
+def squishy(duration: float, centroid: float, rate: float, seed: int) -> np.ndarray:
+    """Soft pressure/release texture for a confirmed squishy trigger.
+
+    This is deliberately neither a brush stroke nor a hard impact: rounded
+    low-mid noise pulses and a weak elastic body create the close, yielding
+    character of foam, gel or a soft toy.
+    """
+    rng = _rng(seed); n = int(duration * SR); out = np.zeros(n)
+    pos = int(rng.uniform(0.08, 0.24) * SR)
+    while pos < n - int(0.12 * SR):
+        length = int(rng.uniform(0.20, 0.52) * SR); end = min(n, pos + length)
+        body = _bandpass(pink_noise(end - pos, rng), 90, min(4200, max(900, centroid * 1.35)))
+        env = np.sin(np.linspace(0, np.pi, end - pos)) ** 1.65
+        elastic = 0.12 * np.sin(2 * np.pi * rng.uniform(90, 220) * np.arange(end - pos) / SR)
+        out[pos:end] += (body * 0.18 + elastic) * env * rng.uniform(0.20, 0.55)
+        pos += int(rng.uniform(0.75, 1.20) / max(rate, 0.35) * SR)
+    return _lowpass(out, min(5500, max(1800, centroid * 1.7)))
+
+
+def mouth_sound(duration: float, centroid: float, rate: float, seed: int, intensity: float = 1.0) -> np.ndarray:
+    """Soft close-mic wet articulation without percussive impacts.
+
+    This remains original procedural synthesis: it intentionally uses no
+    creator recording.  It deliberately avoids isolated clicks and abrupt
+    attacks: those are perceived as tapping after loudness normalisation.
+    """
+    rng = _rng(seed); n = int(duration * SR); out = np.zeros(n)
+    pos = int(rng.uniform(0.12, 0.35) * SR)
+    while pos < n - int(0.16 * SR):
+        length = int(rng.uniform(0.28, 0.70) * SR); end = min(n, pos + length)
+        # Pink-ish, low-mid wet texture with a slow rounded envelope instead
+        # of individual plosive smacks.
+        wet = _bandpass(pink_noise(end - pos, rng), max(100, centroid * 0.10), min(10000, centroid * 1.75))
+        env = np.sin(np.linspace(0, np.pi, end - pos)) ** 1.8
+        wobble = 0.72 + 0.28 * np.sin(np.linspace(0, rng.uniform(5, 11) * np.pi, end - pos))
+        out[pos:end] += wet * env * wobble * rng.uniform(0.055, 0.13) * intensity
+        pos += int(rng.uniform(0.72, 1.30) / max(rate, 0.35) * SR)
+    return _lowpass(out, min(10500, max(1800, centroid * 2.1)))
+
+
+def ear_licking(duration: float, centroid: float, rate: float, seed: int, params: dict) -> np.ndarray:
+    """Near-ear tongue strokes, distinct from generic mouth sounds.
+
+    The old implementation sent ``ear_licking`` through ``mouth_sound`` with
+    only a different gain.  That made a soft mouth texture, not the short,
+    wet, close-microphone strokes recognised as an ear-lick trigger.  These
+    are still wholly new procedural events: the local examples tune their
+    timing and spectrum but are never concatenated into the output.
+    """
+    rng = _rng(seed); n = int(duration * SR); out = np.zeros(n)
+    wetness = float(np.clip(params.get("lick_wetness", 0.58), 0.12, 1.0))
+    air = float(np.clip(params.get("lick_air", 0.18), 0.0, 0.6))
+    contact_ms = float(np.clip(params.get("lick_contact_ms", params.get("decay_ms", 85.0) * 1.35), 45.0, 280.0))
+    formant = float(np.clip(params.get("lick_formant_hz", max(420.0, centroid * 0.43)), 220.0, 1800.0))
+    # Multiple short, asymmetric strokes yield measurable events at the
+    # original rate; a rounded fade-in avoids the false tapping impression.
+    pos = int(rng.uniform(0.10, 0.26) * SR)
+    while pos < n - int(0.09 * SR):
+        length = int(rng.uniform(0.72, 1.28) * contact_ms / 1000 * SR)
+        end = min(n, pos + max(length, int(0.055 * SR))); count = end - pos
+        t = np.arange(count) / SR
+        rise = np.sin(np.linspace(0, np.pi, count)) ** 1.35
+        # A moving low formant gives the tongue/body movement without a
+        # bell-like resonance.  The coloured component supplies saliva-like
+        # friction; both stay soft at onset.
+        glide = formant * (0.84 + 0.18 * np.sin(2 * np.pi * rng.uniform(2.0, 5.0) * t + rng.uniform(0, np.pi)))
+        body = np.sin(2 * np.pi * glide * t + 0.22 * np.sin(2 * np.pi * 6.0 * t))
+        wet = _bandpass(pink_noise(count, rng), max(80, centroid * 0.055), min(10000, centroid * 2.25))
+        saliva = _lowpass(rng.standard_normal(count), min(6800, max(1400, centroid * 2.0)))
+        signal_part = (body * (0.034 + 0.035 * wetness) + wet * (0.055 + 0.15 * wetness) + saliva * 0.025 * wetness) * rise
+        out[pos:end] += signal_part
+        pos += int(rng.uniform(0.72, 1.26) / max(rate, 0.55) * SR)
+    # Very quiet breath underneath makes the contact close and organic rather
+    # than a series of isolated synthetic taps.
+    bed = _bandpass(pink_noise(n, rng), max(90, centroid * 0.07), min(6500, centroid * 1.35))
+    out += bed * air * 0.014
+    return _lowpass(out, min(9500, max(2200, centroid * 2.25)))
+
+
+def whisper_texture(duration: float, seed: int) -> np.ndarray:
+    """Very soft, continuous breathy texture for a confirmed whisper trigger."""
+    rng = _rng(seed); n = int(duration * SR)
+    base = _bandpass(pink_noise(n, rng), 500, 5000)
+    slow = 0.18 + 0.12 * np.sin(2 * np.pi * rng.uniform(0.18, 0.42) * np.arange(n) / SR + rng.uniform(0, np.pi))
+    return _lowpass(base * slow, 5500)
+
+
 def make_trigger(label: str, duration: float, params: dict, seed: int) -> np.ndarray:
+    sound = _make_trigger(label, duration, params, seed)
+    model = params.get("texture_model")
+    if not model or len(sound) < 2048:
+        return sound
+    from scipy.signal import welch, firwin2, fftconvolve
+    frequencies = np.asarray(model["frequencies"], dtype=float)
+    target = np.asarray(model["power"], dtype=float)
+    if frequencies.shape != target.shape or not np.isfinite(target).all() or np.any(target < 0):
+        raise ValueError("Ungültiges Trigger-Spektralmodell")
+    freq, current = welch(sound, SR, nperseg=2048)
+    current /= max(float(current.sum()), 1e-20)
+    desired = np.interp(freq, frequencies, target)
+    gain = np.clip(np.sqrt((desired + 1e-12) / (current + 1e-12)), 0.03, 30)
+    kernel = firwin2(513, freq / (SR / 2), gain)
+    sound = fftconvolve(sound, kernel, mode="same")
+    if label in {"ear_licking", "ear_eating", "mouth_sounds", "brushing", "crinkle", "squishy"}:
+        hop = max(1, int(SR * 0.01))
+        count = (len(sound) + hop - 1) // hop
+        padded = np.pad(sound, (0, count * hop - len(sound))).reshape(count, hop)
+        envelope = np.sqrt(np.mean(padded ** 2, axis=1))
+        ranks = np.argsort(np.argsort(envelope)) / max(count - 1, 1)
+        quantiles = np.asarray(model["envelope_quantiles"], dtype=float)
+        desired_envelope = np.interp(ranks, np.linspace(0, 1, len(quantiles)), quantiles)
+        desired_envelope *= max(float(np.sqrt(np.mean(sound ** 2))), 1e-12)
+        scale = np.clip(desired_envelope / np.maximum(envelope, 1e-9), 0.1, 10)
+        sound *= np.interp(np.arange(len(sound)), np.arange(count) * hop, scale)
+    return sound
+
+
+def _make_trigger(label: str, duration: float, params: dict, seed: int) -> np.ndarray:
     """Erzeugt ein Mono-Signal fuer ein Segment. params kommt aus dem Stil-Profil (+ Session-Vorgaben)."""
     centroid = float(params.get("centroid", 2200)); rate = float(params.get("onset_rate", 2.0))
     if label == "tapping":
         material = params.get("material") or "wood"; recorded = float(params.get("decay_ms") or 0)
         decay_scale = float(np.clip(recorded / (MATERIALS[material][1] * 1000 * 1.15), 0.5, 2.5)) if recorded > 0 else 1.0     # 10-dB-Abklingzeit = 1,15 x Zeitkonstante                  # Abklingzeit wie im Original
         jitter = float(np.clip(float(params.get("rate_cv", 0.6)) * 0.4, 0.08, 0.5))                                            # Regelmaessigkeit wie im Original
-        return tapping(duration, max(rate, 1.0), material, max(0.7, min(1.6, centroid / 2200)), seed, jitter, decay_scale)
-    if label == "brushing": return brushing(duration, centroid, seed)
-    if label == "scratching": return scratching(duration, centroid, seed)
-    if label == "breath": return breathing(duration, seed)
-    if label == "crinkle": return crinkle(duration, max(rate, 1.0), seed)
+        if material == "nails":
+            decay_scale = min(decay_scale, 0.7)
+        brightness = max(0.7, min(1.6, centroid / 2200))
+        if material == "phone":
+            rate *= 0.68
+        return tapping(duration, max(rate, 1.0), material, min(brightness, 1.0) if material == "nails" else brightness, seed, jitter, decay_scale)
+    if label == "brushing": return brushing(duration, centroid, max(rate, 0.35), seed)
+    if label == "scratching": return scratching(duration, centroid, max(rate, 0.4), seed)
+    if label == "breath": return breathing(duration, centroid, seed)
+    if label == "crinkle": return crinkle(duration, max(rate, 0.25), centroid, seed)
+    if label == "squishy": return squishy(duration, centroid, max(rate, 0.35), seed)
+    if label == "mouth_sounds": return mouth_sound(duration, centroid, max(rate, 0.35), seed, 0.85)
+    if label == "ear_licking": return ear_licking(duration, centroid, max(rate, 0.35), seed, params)
+    if label == "ear_eating": return mouth_sound(duration, centroid, max(rate, 0.35), seed, 1.15)
+    if label == "whispering": return whisper_texture(duration, seed)
     return np.zeros(int(duration * SR))
 
 

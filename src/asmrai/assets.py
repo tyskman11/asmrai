@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import random
+import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 
-from .config import Config
+from .config import Config, ROOT
 from .db import Database
 from .jobs import JobContext
 from .media import NO_WINDOW, run
@@ -134,7 +137,10 @@ def export_voice_dataset(config: Config, db: Database, creator_id: int, ctx: Job
     """Coqui/LJSpeech-Format (wavs/, metadata_train.csv, metadata_eval.csv) fuer ein Stimm-Fine-Tuning."""
     creator = require_consent(db, creator_id, "voice")
     ctx.log("Kandidaten sammeln ...")
-    candidates = voice_candidates(config, db, creator_id, 2.5, 14.0)[:limit]
+    # XTTS' official fine-tuning recipe accepts clips up to roughly 11.6 s.
+    # Keeping them shorter here prevents a multi-day CPU run from failing only
+    # after the trainer has encountered an overlong row.
+    candidates = voice_candidates(config, db, creator_id, 2.5, 10.5)[:limit]
     clips = same_speaker(config, candidates, ctx, 0.5)
     if not clips: raise ValueError("Keine passenden Sprechstuecke gefunden.")
     folder = config.data / "datasets" / creator["slug"] / "voice"; (folder / "wavs").mkdir(parents=True, exist_ok=True)
@@ -153,6 +159,108 @@ def export_voice_dataset(config: Config, db: Database, creator_id: int, ctx: Job
                                        "Format: Coqui-XTTS-Fine-Tuning (formatter ljspeech-aehnlich: audio_file|text|speaker_name).\n", encoding="utf-8")
     ctx.log(f"{len(rows)} Clips ({seconds / 3600:.2f} h) -> {folder}")
     return {"clips": len(rows), "hours": round(seconds / 3600, 2), "folder": str(folder)}
+
+
+def _dataset_status(folder: Path) -> tuple[int, float]:
+    """Return usable row count and length without trusting a stale README."""
+    train, evaluate = folder / "metadata_train.csv", folder / "metadata_eval.csv"
+    if not train.is_file() or not evaluate.is_file(): return 0, 0.0
+    rows: list[list[str]] = []
+    for file in (train, evaluate):
+        with open(file, encoding="utf-8", newline="") as handle:
+            rows.extend(list(csv.reader(handle, delimiter="|"))[1:])
+    seconds = 0.0
+    try:
+        import soundfile
+        for row in rows:
+            if row and (folder / row[0]).is_file(): seconds += soundfile.info(str(folder / row[0])).duration
+    except Exception:  # only the trainer decides whether a WAV is readable
+        pass
+    return len(rows), seconds
+
+
+def train_xtts(config: Config, db: Database, creator_id: int, ctx: JobContext) -> dict:
+    """Run the official Coqui XTTS fine-tuner in a child process, indefinitely.
+
+    There is deliberately no ``timeout`` or inactivity deadline.  CPU training
+    can take days; it ends only with a trainer result, a real error, or the
+    dashboard's explicit cancel action.
+    """
+    creator = require_consent(db, creator_id, "voice")
+    dataset = config.data / "datasets" / creator["slug"] / "voice"
+    count, seconds = _dataset_status(dataset)
+    if count < 20 or seconds < 120:
+        ctx.log("Datensatz fehlt/ist zu klein – exportiere passende, kurze Sprechclips erneut …")
+        export_voice_dataset(config, db, creator_id, ctx)
+        count, seconds = _dataset_status(dataset)
+    if count < 20 or seconds < 120:
+        raise ValueError(f"XTTS-Fine-Tuning benötigt mindestens 20 saubere Clips und 2 Minuten Sprache; gefunden: {count} Clips, {seconds:.0f} s.")
+
+    output = config.data / "voice_models" / f"{creator['slug']}-xtts"
+    output.mkdir(parents=True, exist_ok=True)
+    log_file = output / "training.log"
+    language = "de" if creator.get("language") == "de" else "en"
+    # Run it as a package module.  Invoking ``xtts_train.py`` by its file path
+    # puts ``src/asmrai`` first on sys.path; then our ``profile.py`` shadows
+    # Python's stdlib ``profile`` module while PyTorch imports cProfile.
+    command = [sys.executable, "-m", "asmrai.xtts_train", "--dataset", str(dataset), "--output", str(output),
+               "--language", language, "--epochs", str(config.get("xtts", "fine_tune_epochs", 10))]
+    if log_file.exists() and not (output / "asmrai_xtts_model.json").exists():
+        previous = log_file.read_text(encoding="utf-8", errors="replace")
+        if "PermissionError" in previous and 'shutil.copy2(config, run_path / "config.json")' in previous:
+            runs = sorted((output / "run" / "training").glob("GPT_XTTS_FT-*"), key=lambda path: path.stat().st_mtime, reverse=True)
+            if runs and (runs[0] / "best_model.pth").is_file():
+                command += ["--finish-run", str(runs[0])]
+                ctx.log("Vorhandenen XTTS-Checkpoint nach Fehler beim Modellabschluss registrieren …")
+    ctx.log(f"Starte echten Coqui-XTTS-Fine-Tuning-Lauf ({count} Clips, {seconds / 60:.1f} min, {language}, CPU/GPU automatisch). Kein Zeitlimit.")
+    ctx.log("Trainer-Protokoll: " + str(log_file))
+    position = 0
+    with open(log_file, "a", encoding="utf-8", buffering=1) as stream:
+        stream.write("\n--- ASMRAI XTTS start " + time.strftime("%F %T") + " ---\n")
+        stream.flush()
+        position = stream.tell()
+        # Linux multiprocessing creates Unix sockets under TMPDIR. The NAS
+        # project path plus the socket name can exceed the kernel path limit.
+        env = {**os.environ, "TMPDIR": "/tmp"} if sys.platform.startswith("linux") else None
+        process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, cwd=str(ROOT), env=env)
+        try:
+            while process.poll() is None:
+                ctx.check()
+                # Read incremental output without depending on a chatty trainer.
+                try:
+                    with open(log_file, encoding="utf-8", errors="replace") as reader:
+                        reader.seek(position); tail = reader.read(); position = reader.tell()
+                    for line in tail.splitlines()[-8:]:
+                        if line.strip(): ctx.log("XTTS: " + line.strip()[:500])
+                    epochs = re.findall(r"EPOCH:\s*(\d+)/(\d+)", tail)
+                    if epochs:
+                        epoch, last_epoch = map(int, epochs[-1])
+                        ctx.progress(min(0.95, 0.05 + 0.9 * epoch / max(last_epoch + 1, 1)), f"XTTS Epoche {epoch + 1}/{last_epoch + 1}")
+                    steps = re.findall(r"STEP:\s*(\d+)/(\d+)\s*--\s*GLOBAL_STEP:\s*(\d+)", tail)
+                    if steps:
+                        step, total, global_step = steps[-1]
+                        ctx.log(f"XTTS Schritt {step}/{total} · Gesamtschritt {global_step}")
+                except OSError:
+                    pass
+                time.sleep(5)
+        except BaseException:
+            # Cancellation is an explicit user action, never an automatic timeout.
+            if process.poll() is None:
+                process.terminate()
+                process.wait()
+            raise
+        if process.returncode != 0:
+            with open(log_file, encoding="utf-8", errors="replace") as reader:
+                reader.seek(position)
+                final_lines = [line.strip() for line in reader if line.strip()]
+            for line in final_lines[-8:]:
+                ctx.log("XTTS: " + line[:500])
+            reason = final_lines[-1] if final_lines else "Siehe Trainer-Protokoll"
+            raise RuntimeError(f"XTTS-Trainer beendet mit Code {process.returncode}: {reason[:500]}. Vollständiger Grund: {log_file}")
+    manifest = output / "asmrai_xtts_model.json"
+    if not manifest.is_file(): raise RuntimeError(f"XTTS-Trainer lieferte kein Modell-Manifest: {manifest}")
+    ctx.log("XTTS-Fine-Tuning erfolgreich abgeschlossen: " + str(manifest))
+    return json.loads(manifest.read_text(encoding="utf-8"))
 
 
 # -- Gesicht --------------------------------------------------------------------------------------
@@ -225,7 +333,7 @@ def extract_faces(config: Config, db: Database, creator_id: int, ctx: JobContext
 
 def run_action(config: Config, db: Database, ctx: JobContext, params: dict) -> None:
     action, cid = params["action"], int(params["creator_id"])
-    handlers = {"voice_refs": build_voice_references, "voice_dataset": export_voice_dataset, "face_refs": extract_faces}
+    handlers = {"voice_refs": build_voice_references, "voice_dataset": export_voice_dataset, "voice_train": train_xtts, "face_refs": extract_faces}
     if action not in handlers: raise ValueError(f"Unbekannte Aktion: {action}")
     result = handlers[action](config, db, cid, ctx)
     ctx.log(json.dumps(result, ensure_ascii=False))

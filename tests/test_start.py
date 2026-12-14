@@ -29,7 +29,7 @@ def test_requirements_cover_required_modules():
 
 def test_config_value_parsing():
     assert start.config_value("comfyui", "autostart", "x") == "true"
-    assert start.config_value("comfyui", "api_url", "") == "http://127.0.0.1:8188"
+    assert start.config_value("comfyui", "api_url", "") == "http://127.0.0.1:8189"
     assert start.config_value("comfyui", "reserve_vram", "") == "1" and start.config_value("comfyui", "missing", "dflt") == "dflt"
     assert start.config_value("web", "port", "") == "8780" and start.config_value("nosection", "k", "d") == "d"
 

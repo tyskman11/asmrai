@@ -227,10 +227,12 @@ def model_summary(config: Config, db: Database, folder: Path) -> dict:
     base = person_dir(config, slug)
     fusion = db.one("SELECT profile, updated FROM styles WHERE persona_slug=?", (slug,)); fused = json.loads(fusion["profile"]) if fusion else None
     def has_files(sub: str) -> bool: return (base / "models" / sub).is_dir() and any((base / "models" / sub).iterdir())
+    usable_looks = sum(1 for r in rows if r["has_face"])
     return {"slug": slug, "folder": folder.name, "name": persona.get("name", folder.name), "images": len(scan_images(folder)), "pending": count_pending(config, db, slug),
-            "looks": len(rows), "styles": sorted({r["style"] or "Stile" for r in rows}), "usable_looks": sum(1 for r in rows if r["has_face"]),
+            "looks": len(rows), "styles": sorted({r["style"] or "Stile" for r in rows}), "usable_looks": usable_looks,
             "main_image": bool(persona.get("image") and persona_image_path(config, slug, persona.get("image"))),
-            "voice_model": has_files("voice") or bool(persona.get("voice_model")), "look_model": has_files("look") or bool(persona.get("look_model")),
+            "voice_model": has_files("voice") or bool(persona.get("voice_model")),
+            "look_model": bool(usable_looks or has_files("look") or persona.get("look_model")), "look_basis": "Referenz-Looks" if usable_looks else None,
             "voice": persona.get("voice"), "path": str(folder),
             "fusion": {"updated": fusion["updated"], "creators": fused.get("fused_from", []), "labels": {k: v["share"] for k, v in fused["labels"].items()}, "hours": fused.get("hours")} if fused else None,
             "blends": sorted(d.name for d in (base / "models" / "voice").iterdir() if (d / "blend.json").exists()) if (base / "models" / "voice").is_dir() else []}

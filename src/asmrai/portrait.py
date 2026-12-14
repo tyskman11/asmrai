@@ -17,11 +17,19 @@ POLL_SECONDS = 10
 
 
 def wait_for_gpu(app, ctx: JobContext, own_id: int) -> None:
-    """Die GPU gehoert zuerst der Analyse/dem Video-Rendering; das Porträt wartet, bis nichts davon laeuft."""
+    """Warte auf laufende Konkurrenzjobs nur bei einem GPU-Backend."""
     announced = False
     while True:
         ctx.check()
-        busy = [j for kind in BUSY_KINDS for j in app.jobs.active(kind) if j["id"] != own_id]
+        try:
+            devices = video._api(app.config, "/system_stats", timeout=5).get("devices", [])
+        except (OSError, ValueError, RuntimeError):
+            devices = []
+        if devices and all(device.get("type") == "cpu" for device in devices):
+            ctx.log("ComfyUI läuft auf der CPU – Porträt wird direkt zum Rendern eingereicht.")
+            return
+        busy = [j for kind in BUSY_KINDS for j in app.jobs.active(kind)
+                if j["id"] != own_id and j["status"] == "running"]
         if not busy: return
         if not announced: ctx.log(f"Warte auf freie GPU ({len(busy)} Job(s) aktiv: {busy[0]['title']}) ..."); announced = True
         time.sleep(POLL_SECONDS)
