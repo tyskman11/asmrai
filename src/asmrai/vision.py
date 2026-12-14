@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import random
+import time
 from collections import Counter
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from . import media
@@ -45,30 +48,80 @@ FOR_KIND = {"tapping": ["tapping"], "brushing": ["brushing", "mic_brushing"], "s
             "speech": ["whispering_to_camera"], "texture": ["hand_movements", "ear_massage", "cupping", "ear_cleaning"]}
 
 
+def _api_key(config: Config) -> str:
+    """Bearer-Schluessel des Vision-Dienstes: VISION_API_KEY oder Schluesseldatei (nie loggen)."""
+    key = os.environ.get("VISION_API_KEY", "").strip()
+    if key: return key
+    file = config.path("vision", "api_key_file", "../Vision/runtime/api-key.txt")
+    try: return file.read_text(encoding="utf-8").strip()
+    except OSError: return ""
+
+
+def _base(config: Config) -> str:
+    return (config.get("vision", "base_url") or config.get("llm", "base_url")).rstrip("/")
+
+
+def _json_from_answer(text: str) -> dict:
+    """Modellantwort -> JSON-Objekt; toleriert Codezaeune und Text um das Objekt."""
+    text = str(text or "").strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start: raise ValueError("Antwort enthaelt kein JSON")
+    return json.loads(text[start:end + 1])
+
+
 def _post(config: Config, model: str, image: bytes) -> dict:
-    base = config.get("vision", "base_url") or config.get("llm", "base_url")
+    """Ein Keyframe -> Labels. ``vision.mode: analyze`` (Standard) nutzt die asynchrone Vision-API mit Schluessel,
+    ``openai`` einen direkt erreichbaren llama.cpp-Server."""
+    if config.get("vision", "mode", "analyze") == "openai": return _post_openai(config, model, image)
+    base, key = _base(config), _api_key(config)
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + key}
+    body = json.dumps({"image": base64.b64encode(image).decode(), "prompt": PROMPT}).encode()
+    # Auf der CPU dauert ein Bild Minuten: kein Zeitlimit. Nur ein Fehler des Dienstes beendet das Warten
+    # (``vision.timeout_seconds`` > 0 setzt auf Wunsch wieder eine Grenze). Die kurzen 30-s-Grenzen gelten nur den einzelnen HTTP-Anfragen.
+    limit = float(config.get("vision", "timeout_seconds", 0) or 0); deadline = time.monotonic() + limit if limit > 0 else None
+    expired = lambda: deadline is not None and time.monotonic() > deadline
+    while True:
+        try:
+            with urlopen(Request(base + "/api/analyze", data=body, headers=headers), timeout=30) as response:
+                job = json.loads(response.read()); break
+        except HTTPError as error:
+            if error.code != 429 or expired(): raise     # 429: der Dienst bearbeitet gerade ein anderes Bild
+            time.sleep(2)
+    while not expired():
+        request = Request(base + job["result_url"], headers={"Authorization": "Bearer " + key})
+        with urlopen(request, timeout=30) as response: result = json.loads(response.read())
+        if result.get("state") == "done": return _json_from_answer(result.get("answer"))
+        if result.get("state") == "error": raise RuntimeError(result.get("error") or "Vision-Dienst meldet einen Fehler")
+        time.sleep(1.5)
+    raise TimeoutError(f"Vision-Antwort nach {limit:.0f} s nicht eingetroffen")
+
+
+def _post_openai(config: Config, model: str, image: bytes) -> dict:
     data_url = "data:image/jpeg;base64," + base64.b64encode(image).decode()
     body = json.dumps({"model": model, "stream": False, "temperature": 0.1, "response_format": {"type": "json_object"},
                        "chat_template_kwargs": {"enable_thinking": False},
                        "messages": [{"role": "user", "content": [{"type": "text", "text": PROMPT}, {"type": "image_url", "image_url": {"url": data_url}}]}]}).encode()
-    request = Request(base.rstrip("/") + "/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
-    with urlopen(request, timeout=float(config.get("vision", "timeout_seconds", 300))) as response:
-        return json.loads(json.loads(response.read())["choices"][0]["message"]["content"])
+    request = Request(_base(config) + "/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
+    limit = float(config.get("vision", "timeout_seconds", 0) or 0)
+    with urlopen(request, timeout=limit if limit > 0 else None) as response:
+        return _json_from_answer(json.loads(response.read())["choices"][0]["message"]["content"])
 
 
 def require_service(config: Config) -> str:
-    """Fail one job clearly when the local VLM is unavailable."""
-    base = (config.get("vision", "base_url") or config.get("llm", "base_url")).rstrip("/")
+    """Fail one job clearly when the local VLM is unavailable or not authorised."""
+    base = _base(config)
     try:
-        request = Request(base + "/health", headers={"Accept": "application/json"})
-        with urlopen(request, timeout=5) as response:
-            if not 200 <= response.status < 300:
-                raise RuntimeError(f"HTTP {response.status}")
+        if config.get("vision", "mode", "analyze") == "openai":
+            with urlopen(Request(base + "/health", headers={"Accept": "application/json"}), timeout=5) as response:
+                if not 200 <= response.status < 300: raise RuntimeError(f"HTTP {response.status}")
+        else:
+            key = _api_key(config)
+            if not key: raise RuntimeError("kein API-Schluessel (VISION_API_KEY oder vision.api_key_file)")
+            with urlopen(Request(base + "/api/status", headers={"Authorization": "Bearer " + key}), timeout=5) as response:
+                status = json.loads(response.read())
+            if not status.get("ready"): raise RuntimeError(f"Modell noch nicht bereit: {status.get('status') or status}")
     except Exception as error:  # noqa: BLE001 - surface the actionable connection reason
-        raise RuntimeError(
-            f"Vision-Dienst ist auf {base} nicht bereit ({error}). "
-            "In SeriesAI zuerst das Vision-Modell fertig herunterladen und den Dienst starten."
-        ) from error
+        raise RuntimeError(f"Vision-Dienst ist auf {base} nicht bereit ({error}).") from error
     return base
 
 
@@ -94,6 +147,57 @@ def analyze_video(config: Config, path: Path, duration: float, work: Path, model
             failures += 1
             if failures >= 3 and not labels: raise RuntimeError(f"Vision-Modell '{model}' liefert keine Antworten: {error}") from error
     return {"model": model, "frames": labels}
+
+
+EXAMPLE_INDEX_BASE = 1000      # frame_index = Basis + Sekunde: kollidiert nie mit den gleichmaessigen Frames 0..n
+
+
+def example_points(library: list[dict]) -> list[tuple[int, float]]:
+    """Beispiele der Triggerbibliothek -> (video_id, Mittelpunkt in s), eindeutig und stabil sortiert."""
+    points: dict[tuple[int, int], tuple[int, float]] = {}
+    for entry in library:
+        for example in entry.get("examples") or []:
+            try: video_id, mid = int(example["video_id"]), (float(example["start"]) + float(example["end"])) / 2
+            except (KeyError, TypeError, ValueError): continue
+            points.setdefault((video_id, int(round(mid))), (video_id, round(mid, 1)))
+    return sorted(points.values())
+
+
+def analyze_examples(config: Config, db, creator_id: int, model: str, ctx=None) -> dict:
+    """Bildabgleich nur an den Beispielen der Triggerbibliothek statt gleichmaessig ueber alle Videos.
+
+    Ein Keyframe pro Beispiel (Mittelpunkt des Originalausschnitts). Bereits beschriftete Zeitpunkte werden uebersprungen;
+    nach jedem Bild wird gespeichert, damit Abbruch und Neustart keinen Fortschritt kosten. Kein Zeitlimit (CPU)."""
+    from .profile import get_profile
+    library = (get_profile(db, creator_id) or {}).get("trigger_library") or []
+    points = example_points(library)
+    if not points: raise ValueError("Keine Trigger-Beispiele vorhanden - zuerst Analyse und Profil berechnen.")
+    done = failed = streak = 0
+    for index, (video_id, t) in enumerate(points):
+        if ctx: ctx.check(); ctx.progress(index / len(points))
+        video = db.one("SELECT path FROM videos WHERE id=?", (video_id,))
+        if not video: continue
+        work = config.work / str(video_id); file = work / "vision.json"
+        try: data = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+        except ValueError: data = {}
+        frames = data.get("frames", [])
+        if any(abs(float(f.get("t", -99)) - t) <= 1.0 for f in frames): continue      # schon beschriftet (frueherer Lauf)
+        frame_index = EXAMPLE_INDEX_BASE + int(round(t)); image = work / "vision" / f"{frame_index}.jpg"
+        if not media.extract_frame(config, Path(video["path"]), t, image, width=512):
+            failed += 1; continue
+        try:
+            label = {"frame_index": frame_index, "t": t, **clean_label(_post(config, model, image.read_bytes()))}
+        except Exception as error:  # noqa: BLE001 - einzelne Frames duerfen scheitern, ein toter Dienst nicht
+            failed += 1; streak += 1
+            if ctx: ctx.log(f"Bild {index + 1}/{len(points)} fehlgeschlagen: {error}")
+            if streak >= 5: raise RuntimeError(f"Vision-Dienst antwortet nicht mehr ({error})") from error
+            continue
+        streak = 0; frames = [f for f in frames if int(f.get("frame_index", -1)) != frame_index] + [label]
+        work.mkdir(parents=True, exist_ok=True)
+        tmp = file.with_suffix(".tmp"); tmp.write_text(json.dumps({"model": model, "frames": sorted(frames, key=lambda f: float(f.get("t", 0)))}, ensure_ascii=False), encoding="utf-8"); tmp.replace(file)
+        done += 1
+        if ctx: ctx.log(f"Bild {index + 1}/{len(points)}: Video {video_id} bei {t:.0f} s -> {', '.join(label['triggers']) or 'keine Handlung'}")
+    return {"points": len(points), "labelled": done, "failed": failed}
 
 
 def aggregate(videos: list[dict]) -> dict:

@@ -45,17 +45,29 @@ def load_frames(config: Config, db: Database, video_id: int) -> list[dict]:
     return sorted(frames.values(), key=lambda f: f["t"])
 
 
-def event_kinds(frames: list[dict], start: float, end: float) -> list[str]:
-    """Klangfamilien der Keyframes, die zum Segment gehoeren (Segment +- halber Frame-Abstand)."""
+def event_kinds(frames: list[dict], start: float, end: float, tolerance: float | None = None) -> list[str]:
+    """Klangfamilien der Keyframes, die zum Segment gehoeren (Segment +- ``tolerance``, sonst halber Frame-Abstand)."""
     if not frames: return []
     times = [float(f["t"]) for f in frames]
     gaps = sorted(b - a for a, b in zip(times, times[1:]) if b > a)
-    half = (gaps[len(gaps) // 2] if gaps else 10.0) / 2
+    half = tolerance if tolerance is not None else (gaps[len(gaps) // 2] if gaps else 10.0) / 2
     kinds: list[str] = []
     for frame in frames:
         if start - half <= float(frame["t"]) <= end + half:
             kinds += [VISION_TO_KIND[t] for t in frame.get("triggers", []) if t in VISION_TO_KIND]
     return kinds
+
+
+def example_members(config: Config, db: Database, examples: list[dict]) -> list[dict]:
+    """Bildbefund der Originalbeispiele eines Clusters (Frames exakt an den Beispielen, Toleranz 1 s)."""
+    cache: dict[int, list[dict]] = {}; members = []
+    for example in examples:
+        try: video_id, start, end = int(example["video_id"]), float(example["start"]), float(example["end"])
+        except (KeyError, TypeError, ValueError): continue
+        frames = cache.setdefault(video_id, load_frames(config, db, video_id))
+        near = [f for f in frames if start - 1.0 <= float(f["t"]) <= end + 1.0]
+        members.append({"vision_frames": len(near), "vision_kinds": sorted(set(event_kinds(near, start, end, 1.0)))})
+    return members
 
 
 def fuse_cluster(audio_label: str, audio_kind: str, audio_name: str, members: list[dict]) -> dict:

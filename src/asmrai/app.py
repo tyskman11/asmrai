@@ -36,6 +36,7 @@ class App:
         self.watcher = None   # wird von web.serve gesetzt
         self.jobs.register("process", lambda ctx, p: pipeline.process_creator(self.config, self.db, ctx, p))
         self.jobs.register("profile", self._rebuild_profile_job)
+        self.jobs.register("vision_examples", self._vision_examples_job)
         self.jobs.register("audio", lambda ctx, p: generate.render_audio(self.config, self.db, p["session_id"], ctx))
         self.jobs.register("assets", lambda ctx, p: assets.run_action(self.config, self.db, ctx, p))
         self.jobs.register("trigger_train", self._train_trigger_job)
@@ -76,6 +77,23 @@ class App:
         ctx.log("Stilwerte und Triggerbibliothek werden aus den vorhandenen Analysemerkmalen neu berechnet …")
         build_profile(self.db, creator_id)
         ctx.progress(1.0, "Profil und Triggerbibliothek aktualisiert.")
+
+    def _vision_examples_job(self, ctx, params: dict) -> None:
+        """Bild/Ton-Abgleich: Vision-Modell beschriftet nur die Trigger-Beispiele; danach wird die Bibliothek mit dem Bildbefund neu gebaut."""
+        from . import vision
+        creator_id = int(params["creator_id"]); model = self.config.get("vision", "model")
+        if not model: raise ValueError("Kein Vision-Modell konfiguriert (config.yaml vision.model).")
+        vision.require_service(self.config)
+        ctx.log("Vision beschriftet die Original-Beispiele der Triggerbibliothek (ohne Zeitlimit, CPU) ...")
+        result = vision.analyze_examples(self.config, self.db, creator_id, model, ctx)
+        ctx.log(f"{result['labelled']} neue Bilder beschriftet, {result['failed']} fehlgeschlagen ({result['points']} Beispiele). Bibliothek wird mit dem Bildbefund neu berechnet ...")
+        build_profile(self.db, creator_id)
+        ctx.progress(1.0, "Bild/Ton-Abgleich abgeschlossen.")
+
+    def start_vision_examples(self, creator_id: int) -> int:
+        creator = self.db.one("SELECT name FROM creators WHERE id=?", (creator_id,))
+        if not creator: raise ValueError("Creator nicht gefunden.")
+        return self.jobs.submit("vision_examples", f"Bild/Ton-Abgleich: {creator['name']}", {"creator_id": creator_id})
 
     # -- Creators -----------------------------------------------------------------------------
     def add_creator(self, name: str, source_dir: str, notes: str = "") -> dict:

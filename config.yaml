@@ -35,10 +35,12 @@ inbox:                         # Eingangsordner: neue Videos werden erkannt; die
 vision:                        # lokaler Vision-Dienst (Keyframes -> Katalog fuer Bild-Prompts)
   model: "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
   base_url: "http://127.0.0.1:11436"
+  mode: "analyze"              # analyze = asynchrone Vision-API (/api/analyze, Bearer-Schluessel) | openai = direkter llama.cpp-Server
+  api_key_file: "../Vision/runtime/api-key.txt"   # alternativ Umgebungsvariable VISION_API_KEY; der Schluessel wird nie geloggt
   # Mehr Proben senken die Gefahr, kurze ASMR-Handlungen zwischen zwei Keyframes
   # zu verpassen. Reine Geraeusche werden dabei nie als sichere Bild-Tatsache ausgegeben.
-  frames_per_video: 24
-  timeout_seconds: 300
+  frames_per_video: 24         # nur fuer die gleichmaessige Videoanalyse (Standard aus); der Bild/Ton-Abgleich nutzt die Trigger-Beispiele
+  timeout_seconds: 0           # 0 = kein Zeitlimit (CPU-Betrieb: ein Bild dauert Minuten)
 
 comfyui:                       # optional: KI-Video fuer Sessions
   autostart: true              # start.py startet ComfyUI mit, falls es nicht schon laeuft (laeuft es, bleibt es unberuehrt)

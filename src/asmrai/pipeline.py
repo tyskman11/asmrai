@@ -145,7 +145,7 @@ def process_video(config: Config, db: Database, video: dict, ctx: JobContext, op
 
     # Sobald ein lokales Vision-Modell konfiguriert ist, gehoert Bildanalyse zur
     # Standard-Pipeline. Ein explizites false aus dem Dashboard bleibt moeglich.
-    vision_enabled = options.get("vision", bool(config.get("vision", "model")))
+    vision_enabled = bool(options.get("vision", False))      # gleichmaessige Videobild-Analyse nur auf ausdruecklichen Wunsch (CPU: Minuten pro Bild)
     if vision_enabled and (force or not _done(db, vid, "vision")):
         from . import vision
         model = options.get("vision_model") or config.get("vision", "model")
@@ -216,7 +216,7 @@ def process_creator(config: Config, db: Database, ctx: JobContext, params: dict)
     # A missing VLM used to be swallowed per video, leaving a misleading
     # successful job and hundreds of identical stage errors. Test it once at
     # job start so the dashboard can show one precise, retryable reason.
-    vision_requested = params.get("vision", bool(config.get("vision", "model")))
+    vision_requested = bool(params.get("vision", False))
     model = params.get("vision_model") or config.get("vision", "model")
     if vision_requested and model and videos:
         from . import vision

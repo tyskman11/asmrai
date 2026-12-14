@@ -89,7 +89,7 @@ def build_profile(db: Database, creator_id: int) -> dict:
                          "fps": Counter(round(v["fps"]) for v in videos if v["fps"]).most_common(1)[0][0] if any(v["fps"] for v in videos) else None}
     try:
         from . import triggers
-        profile["trigger_library"] = triggers.build_library(db, creator_id)               # einzelne, nachbaubare Trigger des Creators
+        profile["trigger_library"] = triggers.build_library(db, creator_id, config=config)               # einzelne, nachbaubare Trigger des Creators
     except Exception as error:  # noqa: BLE001 - Profil bleibt auch ohne Bibliothek nutzbar
         logging.getLogger("asmrai.analysis").error("Trigger-Bibliothek fuer Creator %s fehlgeschlagen: %s", creator_id, error, exc_info=True); profile["trigger_library"] = []
     from . import vision

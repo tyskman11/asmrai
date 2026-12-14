@@ -117,6 +117,9 @@ class Api:
     @route("POST", r"/api/creators/(\d+)/profile")
     def rebuild_profile(self, q, body, cid): return {"job": self.app.rebuild_profile(int(cid))}
 
+    @route("POST", r"/api/creators/(\d+)/vision-examples")
+    def vision_examples(self, q, body, cid): return {"job": self.app.start_vision_examples(int(cid))}
+
     @route("GET", r"/api/videos/(\d+)")
     def video(self, q, body, vid): return self.app.video_detail(int(vid))
 

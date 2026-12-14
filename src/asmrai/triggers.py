@@ -140,7 +140,7 @@ def _vector(desc: dict) -> list[float]:
             desc["onset_cv"], math.log1p(desc["decay_ms"]), *desc["mfcc"]]
 
 
-def build_library(db: Database, creator_id: int, seed: int = 1) -> list[dict]:
+def build_library(db: Database, creator_id: int, seed: int = 1, config: Config | None = None) -> list[dict]:
     """Trigger-Bibliothek eines Creators: geclusterte, benannte Trigger mit Rezept, Anteil und Beispielen."""
     from sklearn.cluster import KMeans
     from sklearn.metrics import silhouette_score
@@ -167,12 +167,16 @@ def build_library(db: Database, creator_id: int, seed: int = 1) -> list[dict]:
             stats = {key: float(np.mean([m["desc"][key] for m in members if key in m["desc"]])) if any(key in m["desc"] for m in members) else 0.0 for key in STAT_KEYS}
             kind, name, material = classify_cluster(label, stats)
             from . import crossmodal
-            fused = crossmodal.fuse_cluster(label, kind, name, [m["desc"] for m in members])
+            center = np.mean([matrix[i] for i, c in enumerate(labels) if c == cluster], axis=0)
+            nearest = sorted((i for i, c in enumerate(labels) if c == cluster), key=lambda i: float(np.linalg.norm(matrix[i] - center)))[:5]
+            examples = [{"video_id": items[i]["video_id"], "start": items[i]["start"], "end": min(items[i]["end"], items[i]["start"] + 8)} for i in nearest]
+            voters = [m["desc"] for m in members]
+            if config is not None and not any(d.get("vision_frames") for d in voters):
+                voters = crossmodal.example_members(config, db, examples)      # Bildabgleich an den Originalbeispielen (Vision-Job)
+            fused = crossmodal.fuse_cluster(label, kind, name, voters)
             if fused["kind"]:      # Bild widerlegt die grobe Tonklasse bzw. liefert die Handlung, die der Ton nicht unterscheidet
                 kind = fused["kind"]; material = material_for(stats["resonance_hz"], stats["decay_ms"], stats["centroid"]) if kind == "tapping" else None
                 name = f"tapping_{material}" if kind == "tapping" else fused["name"]
-            center = np.mean([matrix[i] for i, c in enumerate(labels) if c == cluster], axis=0)
-            nearest = sorted((i for i, c in enumerate(labels) if c == cluster), key=lambda i: float(np.linalg.norm(matrix[i] - center)))[:3]
             durations = [m["end"] - m["start"] for m in members]
             pending.append({"name": name, "kind": kind, "label": label, "share": round(sum(durations) / total_time, 4), "segments": len(members),
                             "duration": {"mean": round(float(np.mean(durations)), 2), "median": round(float(np.median(durations)), 2)},
@@ -180,7 +184,7 @@ def build_library(db: Database, creator_id: int, seed: int = 1) -> list[dict]:
                             "recipe": {"kind": kind, "material": material, "centroid": round(stats["centroid"], 1), "onset_rate": round(stats["onset_rate"], 2),
                                        "rate_cv": round(min(stats["onset_cv"], 2.0), 2), "decay_ms": round(stats["decay_ms"], 1), "resonance_hz": round(stats["resonance_hz"], 1),
                                        "level_db": round(stats["level_db"], 1), "width": round(stats["width"], 2)},
-                            "examples": [{"video_id": items[i]["video_id"], "start": items[i]["start"], "end": min(items[i]["end"], items[i]["start"] + 8)} for i in nearest]})
+                            "examples": examples})
     groups: dict[str, list[dict]] = {}
     for t in pending: groups.setdefault(t["name"], []).append(t)
     for name, group in groups.items():          # gleichnamige Trigger unterscheiden: hellerer = _bright, dumpferer = _dull, weitere nummeriert
