@@ -142,6 +142,9 @@ def _vector(desc: dict) -> list[float]:
 
 def build_library(db: Database, creator_id: int, seed: int = 1, config: Config | None = None) -> list[dict]:
     """Trigger-Bibliothek eines Creators: geclusterte, benannte Trigger mit Rezept, Anteil und Beispielen."""
+    from . import detect
+    learned = detect.library(db, creator_id)          # markierte Beispiele haben Vorrang vor den unbeaufsichtigten Clustern
+    if learned: return learned
     from sklearn.cluster import KMeans
     from sklearn.metrics import silhouette_score
     from sklearn.preprocessing import StandardScaler
@@ -173,7 +176,7 @@ def build_library(db: Database, creator_id: int, seed: int = 1, config: Config |
             voters = [m["desc"] for m in members]
             if config is not None and not any(d.get("vision_frames") for d in voters):
                 voters = crossmodal.example_members(config, db, examples)      # Bildabgleich an den Originalbeispielen (Vision-Job)
-            fused = crossmodal.fuse_cluster(label, kind, name, voters)
+            fused = crossmodal.fuse_cluster(label, kind, name, voters, bool(config.get("vision", "override", False)) if config else False)
             if fused["kind"]:      # Bild widerlegt die grobe Tonklasse bzw. liefert die Handlung, die der Ton nicht unterscheidet
                 kind = fused["kind"]; material = material_for(stats["resonance_hz"], stats["decay_ms"], stats["centroid"]) if kind == "tapping" else None
                 name = f"tapping_{material}" if kind == "tapping" else fused["name"]

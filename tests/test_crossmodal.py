@@ -30,10 +30,10 @@ def test_fusion_agree_conflict_and_corrections():
     conflict = crossmodal.fuse_cluster("tapping", "tapping", "tapping_wood", members([["brushing"]] * 3))
     assert conflict["evidence"]["status"] == "conflict" and conflict["kind"] is None
     # Ohr-Lecken kann der Ton nicht unterscheiden -> Bild gewinnt, auch gegen Tapping
-    licking = crossmodal.fuse_cluster("tapping", "tapping", "tapping_glass", members([["ear_licking"]] * 3))
+    licking = crossmodal.fuse_cluster("tapping", "tapping", "tapping_glass", members([["ear_licking"]] * 3), True)
     assert licking["kind"] == "ear_licking" and licking["evidence"]["status"] == "corrected_by_vision"
     # mehrdeutige Tonklasse folgt dem Bild
-    assert crossmodal.fuse_cluster("texture", "crinkle", "rustle", members([["scratching"]] * 3))["kind"] == "scratching"
+    assert crossmodal.fuse_cluster("texture", "crinkle", "rustle", members([["scratching"]] * 3), True)["kind"] == "scratching"
     # zu wenig Bildabdeckung / uneindeutig -> Ton bleibt
     assert crossmodal.fuse_cluster("texture", "crinkle", "rustle", members([["scratching"]], covered=True))["evidence"]["status"] == "audio_only"
     assert crossmodal.fuse_cluster("texture", "crinkle", "rustle", members([["scratching"], ["brushing"], [], []]))["evidence"]["status"] == "undecided"
@@ -47,7 +47,9 @@ def test_library_is_corrected_by_vision_and_keeps_evidence(tmp_path):
     for row in rows:
         desc = json.loads(row["desc"]); desc.update(vision_frames=2, vision_kinds=["ear_licking"])
         app.db.execute("UPDATE trigger_events SET desc=? WHERE id=?", (json.dumps(desc), row["id"]))
-    library = triggers.build_library(app.db, creator["id"])
+    assert triggers.build_library(app.db, creator["id"])[0]["recipe"]["kind"] == "tapping"      # Standard: Bild ueberstimmt den Ton nicht
+    cfg.raw.setdefault("vision", {})["override"] = True
+    library = triggers.build_library(app.db, creator["id"], config=cfg)
     assert library and library[0]["name"] == "ear_licking" and library[0]["recipe"]["kind"] == "ear_licking"
     assert library[0]["evidence"]["status"] == "corrected_by_vision" and library[0]["evidence"]["vision"] == {"ear_licking": 1.0}
     assert triggers.is_generatable_library_entry(library[0])
@@ -120,6 +122,7 @@ def test_vision_runs_only_on_trigger_examples_and_corrects_the_library(tmp_path,
     result = vision.analyze_examples(cfg, app.db, creator["id"], "m")
     assert result["labelled"] == len(points) and len(calls) == len(points)
     assert vision.analyze_examples(cfg, app.db, creator["id"], "m")["labelled"] == 0 and len(calls) == len(points)      # Fortschritt bleibt erhalten
+    cfg.raw.setdefault("vision", {})["override"] = True
     corrected = triggers.build_library(app.db, creator["id"], config=cfg)
     assert corrected[0]["name"] == "ear_licking" and corrected[0]["evidence"]["status"] == "corrected_by_vision"
     assert corrected[0]["evidence"]["covered"] >= 2

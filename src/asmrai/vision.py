@@ -183,7 +183,7 @@ def analyze_examples(config: Config, db, creator_id: int, model: str, ctx=None) 
         frames = data.get("frames", [])
         if any(abs(float(f.get("t", -99)) - t) <= 1.0 for f in frames): continue      # schon beschriftet (frueherer Lauf)
         frame_index = EXAMPLE_INDEX_BASE + int(round(t)); image = work / "vision" / f"{frame_index}.jpg"
-        if not media.extract_frame(config, Path(video["path"]), t, image, width=512):
+        if not media.extract_frame(config, Path(video["path"]), t, image, width=int(config.get("vision", "image_width", 336))):
             failed += 1; continue
         try:
             label = {"frame_index": frame_index, "t": t, **clean_label(_post(config, model, image.read_bytes()))}

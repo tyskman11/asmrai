@@ -70,7 +70,7 @@ def example_members(config: Config, db: Database, examples: list[dict]) -> list[
     return members
 
 
-def fuse_cluster(audio_label: str, audio_kind: str, audio_name: str, members: list[dict]) -> dict:
+def fuse_cluster(audio_label: str, audio_kind: str, audio_name: str, members: list[dict], override: bool = False) -> dict:
     """-> {"kind", "name", "evidence"}; kind/name sind None, wenn der Ton-Befund bleibt."""
     covered = [m for m in members if m.get("vision_frames")]
     evidence = {"audio": audio_kind, "status": "audio_only", "covered": len(covered), "vision": {}}
@@ -84,7 +84,7 @@ def fuse_cluster(audio_label: str, audio_kind: str, audio_name: str, members: li
         evidence["status"] = "undecided"; return {"kind": None, "name": None, "evidence": evidence}
     if top == audio_kind:
         evidence["status"] = "agree"; return {"kind": None, "name": None, "evidence": evidence}
-    if top in AUDIO_BLIND or audio_label in AMBIGUOUS_AUDIO:
+    if override and (top in AUDIO_BLIND or audio_label in AMBIGUOUS_AUDIO):
         evidence.update(status="corrected_by_vision", corrected_from=audio_name)
         return {"kind": top, "name": top, "evidence": evidence}
     evidence["status"] = "conflict"; return {"kind": None, "name": None, "evidence": evidence}

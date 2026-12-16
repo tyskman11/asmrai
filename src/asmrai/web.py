@@ -117,6 +117,18 @@ class Api:
     @route("POST", r"/api/creators/(\d+)/profile")
     def rebuild_profile(self, q, body, cid): return {"job": self.app.rebuild_profile(int(cid))}
 
+    @route("POST", r"/api/creators/(\d+)/detect")
+    def detect_triggers(self, q, body, cid): return {"job": self.app.start_detect(int(cid))}
+
+    @route("GET", r"/api/videos/(\d+)/marks")
+    def marks(self, q, body, vid): return self.app.marks(int(vid))
+
+    @route("POST", r"/api/videos/(\d+)/marks")
+    def add_mark(self, q, body, vid): return self.app.add_mark(int(vid), body)
+
+    @route("DELETE", r"/api/marks/(\d+)")
+    def delete_mark(self, q, body, mid): return self.app.delete_mark(int(mid))
+
     @route("POST", r"/api/creators/(\d+)/vision-examples")
     def vision_examples(self, q, body, cid): return {"job": self.app.start_vision_examples(int(cid))}
 

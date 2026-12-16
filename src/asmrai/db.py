@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS vision_labels(
   approved INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL,
   UNIQUE(video_id, frame_index));
 CREATE INDEX IF NOT EXISTS vision_labels_video ON vision_labels(video_id);
+CREATE TABLE IF NOT EXISTS trigger_marks(
+  id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  start REAL NOT NULL, end REAL NOT NULL, label TEXT NOT NULL, ear TEXT NOT NULL DEFAULT 'both', created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS trigger_detections(
+  id INTEGER PRIMARY KEY, video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  start REAL NOT NULL, end REAL NOT NULL, label TEXT NOT NULL, ear TEXT NOT NULL, score REAL NOT NULL, created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS detections_video ON trigger_detections(video_id);
 """
 
 

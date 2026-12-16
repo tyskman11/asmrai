@@ -40,6 +40,8 @@ vision:                        # lokaler Vision-Dienst (Keyframes -> Katalog fue
   # Mehr Proben senken die Gefahr, kurze ASMR-Handlungen zwischen zwei Keyframes
   # zu verpassen. Reine Geraeusche werden dabei nie als sichere Bild-Tatsache ausgegeben.
   frames_per_video: 24         # nur fuer die gleichmaessige Videoanalyse (Standard aus); der Bild/Ton-Abgleich nutzt die Trigger-Beispiele
+  override: false              # true = Bildbefund darf den Ton-Befund aendern; aus, weil Qwen 3B oft faelschlich "brushing" sieht
+  image_width: 336             # Breite der Keyframes im Bild/Ton-Abgleich; kleiner = deutlich schneller auf der CPU
   timeout_seconds: 0           # 0 = kein Zeitlimit (CPU-Betrieb: ein Bild dauert Minuten)
 
 comfyui:                       # optional: KI-Video fuer Sessions
@@ -78,3 +80,6 @@ web:
   # auslösen; alle fremden Webseiten bleiben durch den CSRF-Schutz blockiert.
   allowed_origins:
     - "https://tyskman11.duckdns.org"
+
+detect:                        # Erkennung aus markierten Beispielen
+  threshold: 0.5               # hoeher = weniger, sicherere Treffer; Mischungen liegen oft knapp ueber 0.5

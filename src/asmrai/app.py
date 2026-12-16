@@ -37,6 +37,7 @@ class App:
         self.jobs.register("process", lambda ctx, p: pipeline.process_creator(self.config, self.db, ctx, p))
         self.jobs.register("profile", self._rebuild_profile_job)
         self.jobs.register("vision_examples", self._vision_examples_job)
+        self.jobs.register("detect", self._detect_job)
         self.jobs.register("audio", lambda ctx, p: generate.render_audio(self.config, self.db, p["session_id"], ctx))
         self.jobs.register("assets", lambda ctx, p: assets.run_action(self.config, self.db, ctx, p))
         self.jobs.register("trigger_train", self._train_trigger_job)
@@ -94,6 +95,40 @@ class App:
         creator = self.db.one("SELECT name FROM creators WHERE id=?", (creator_id,))
         if not creator: raise ValueError("Creator nicht gefunden.")
         return self.jobs.submit("vision_examples", f"Bild/Ton-Abgleich: {creator['name']}", {"creator_id": creator_id})
+
+    def _detect_job(self, ctx, params: dict) -> None:
+        from . import detect
+        creator_id = int(params["creator_id"]); result = detect.run(self.config, self.db, creator_id, ctx)
+        minutes = ", ".join(f"{k} {v} min" for k, v in result["minutes"].items()) or "keine Treffer"
+        ctx.log(f"Erkannt: {minutes}; gleichzeitig mehrere Trigger: {result['mixed_minutes']} min. Bibliothek wird neu berechnet ...")
+        build_profile(self.db, creator_id); ctx.progress(1.0, "Erkennung abgeschlossen.")
+
+    def start_detect(self, creator_id: int) -> int:
+        creator = self.db.one("SELECT name FROM creators WHERE id=?", (creator_id,))
+        if not creator: raise ValueError("Creator nicht gefunden.")
+        return self.jobs.submit("detect", f"Trigger aus Beispielen erkennen: {creator['name']}", {"creator_id": creator_id})
+
+    def marks(self, video_id: int) -> dict:
+        from . import detect
+        return {"labels": list(detect.LABELS), "marks": self.db.query("SELECT * FROM trigger_marks WHERE video_id=? ORDER BY start", (video_id,)),
+                "detections": self.db.query("SELECT start,end,label,ear,score FROM trigger_detections WHERE video_id=? ORDER BY start LIMIT 500", (video_id,)),
+                "counts": {r["label"]: r["n"] for r in self.db.query("SELECT label,COUNT(*) AS n FROM trigger_marks GROUP BY label")}}
+
+    def add_mark(self, video_id: int, data: dict) -> dict:
+        from . import detect
+        if not self.db.one("SELECT 1 AS x FROM videos WHERE id=?", (video_id,)): raise ValueError("Video nicht gefunden.")
+        label, ear = str(data.get("label", "")), str(data.get("ear", "both"))
+        start, end = float(data.get("start")), float(data.get("end"))
+        if label not in detect.LABELS or ear not in detect.EARS: raise ValueError("Unbekannter Trigger oder Ohr.")
+        if not (0 <= start < end <= start + 120): raise ValueError("Bereich ungueltig: Ende nach Start, hoechstens 120 s.")
+        self.db.execute("INSERT INTO trigger_marks(video_id,start,end,label,ear,created) VALUES(?,?,?,?,?,?)", (video_id, start, end, label, ear, time.time()))
+        return self.marks(video_id)
+
+    def delete_mark(self, mark_id: int) -> dict:
+        row = self.db.one("SELECT video_id FROM trigger_marks WHERE id=?", (mark_id,))
+        if not row: raise ValueError("Markierung nicht gefunden.")
+        self.db.execute("DELETE FROM trigger_marks WHERE id=?", (mark_id,))
+        return self.marks(row["video_id"])
 
     # -- Creators -----------------------------------------------------------------------------
     def add_creator(self, name: str, source_dir: str, notes: str = "") -> dict:
